@@ -105,7 +105,6 @@ class CatalystForge:
         binding_energies: list[float] | None = None,
         preloaded_atoms: dict[str, "Atoms | None"] | None = None,
         file_ext: str = ".vasp",
-        energy_cutoff: float = 10.0,
         sanitize_otf: bool = True,
         relax_otf: bool = False,
         dedupe_otf: bool = False,
@@ -126,7 +125,6 @@ class CatalystForge:
         self.relaxed_strucs = relaxed_strucs
         self.sanitized_strucs = sanitized_strucs
         self.file_ext = file_ext
-        self.energy_cutoff = energy_cutoff
         self.sanitize_otf = sanitize_otf
         self.n_strucs = n_strucs
         self.seed = seed
@@ -253,9 +251,9 @@ class CatalystForge:
     def relax(self, atoms: Atoms | None) -> Atoms | None:
         """Relax with the MLFF and record is_relaxed on atoms.info.
 
-        is_relaxed covers the whole MLFF stage: the optimizer converged, the
-        energy could be extracted, and it is within energy_cutoff. Sole writer of
-        that flag; it never touches is_valid.
+        is_relaxed means the optimizer converged and the energy could be extracted.
+        No energy cutoff is applied here; filter on computed_binding_E downstream.
+        Sole writer of that flag; it never touches is_valid.
         """
         atoms_rlxd, converged = relax_w_mlff(
             atoms=atoms,
@@ -274,10 +272,6 @@ class CatalystForge:
         except Exception as e:
             logging.warning(f"Energy extraction failed for {atoms.info.get('fname')}: {e}")
             atoms.info["is_relaxed"] = False
-            return None
-
-        if computed_E > self.energy_cutoff:
-            atoms.info["is_relaxed"] = False # binding energy above cutoff, discard sample
             return None
 
         atoms.info["is_relaxed"] = True
