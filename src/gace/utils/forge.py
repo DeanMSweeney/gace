@@ -22,17 +22,17 @@ _BINDING_E_THRESHOLD = 0.10  # eV
 _THRESHOLD_MULTIPLIERS = [1, 2, 3, 5, 10]
 
 # Per-stage check flags, each owned by exactly one stage:
-#   is_built                  <- build_from_factorized_repr()
-#   is_valid / is_valid_base  <- sanitize()
-#   is_unique                 <- purge_duplicates_otf()
-#   is_relaxed                <- relax()
+#   is_built                      <- build_from_factorized_repr()
+#   is_valid / is_valid_base      <- sanitize()
+#   is_unique                     <- purge_duplicates_otf()
+#   is_relaxed / is_energy_stable <- relax()
 # A check that did not run records None (blank in the CSV, skipped by logging),
 # which keeps reported rates conditional on the check having run.
-_CHECK_KEYS = ("is_built", "is_valid", "is_valid_base", "is_unique", "is_relaxed")
+_CHECK_KEYS = ("is_built", "is_valid", "is_valid_base", "is_unique", "is_relaxed", "is_energy_stable")
 
 # is_valid_base is a looser diagnostic variant of is_valid and is deliberately
 # excluded from the aggregate.
-_AGGREGATE_KEYS = ("is_built", "is_valid", "is_unique", "is_relaxed")
+_AGGREGATE_KEYS = ("is_built", "is_valid", "is_unique", "is_relaxed", "is_energy_stable")
 
 # The individual sanitisation criteria behind is_valid / is_valid_base. These are
 # recorded per structure in the CSV row only — sanitize() returns them and never
@@ -105,6 +105,7 @@ class CatalystForge:
         binding_energies: list[float] | None = None,
         preloaded_atoms: dict[str, "Atoms | None"] | None = None,
         file_ext: str = ".vasp",
+        energy_cutoff: float = 10.0,
         sanitize_otf: bool = True,
         relax_otf: bool = False,
         dedupe_otf: bool = False,
@@ -125,6 +126,7 @@ class CatalystForge:
         self.relaxed_strucs = relaxed_strucs
         self.sanitized_strucs = sanitized_strucs
         self.file_ext = file_ext
+        self.energy_cutoff = energy_cutoff
         self.sanitize_otf = sanitize_otf
         self.n_strucs = n_strucs
         self.seed = seed
@@ -249,11 +251,13 @@ class CatalystForge:
         }
 
     def relax(self, atoms: Atoms | None) -> Atoms | None:
-        """Relax with the MLFF and record is_relaxed on atoms.info.
+        """Relax with the MLFF and record is_relaxed / is_energy_stable on atoms.info.
 
-        is_relaxed means the optimizer converged and the energy could be extracted.
-        No energy cutoff is applied here; filter on computed_binding_E downstream.
-        Sole writer of that flag; it never touches is_valid.
+        is_relaxed: the optimizer converged and the energy could be extracted.
+        is_energy_stable: computed binding energy <= energy_cutoff (set only when relaxed).
+        Only structures passing both are returned (and so written); the energy of a
+        relaxed structure above the cutoff is still kept on atoms.info for the CSV.
+        Sole writer of these flags; it never touches is_valid.
         """
         atoms_rlxd, converged = relax_w_mlff(
             atoms=atoms,
@@ -275,7 +279,13 @@ class CatalystForge:
             return None
 
         atoms.info["is_relaxed"] = True
+        atoms.info["computed_binding_E"] = computed_E
+        atoms.info["is_energy_stable"] = computed_E <= self.energy_cutoff
+        if not atoms.info["is_energy_stable"]:
+            return None
+
         atoms_rlxd.info["is_relaxed"] = True
+        atoms_rlxd.info["is_energy_stable"] = True
         atoms_rlxd.info["computed_binding_E"] = computed_E
         target_E = atoms.info.get("target_binding_E")
         if target_E is not None:
@@ -364,6 +374,7 @@ class CatalystForge:
             if self.relax_otf and _passed_all_checks(checks):
                 atoms_rlxd = self.relax(atoms=atoms)
                 checks["is_relaxed"] = atoms.info.get("is_relaxed")
+                checks["is_energy_stable"] = atoms.info.get("is_energy_stable")
             elif self.sanitize_otf and _passed_all_checks(checks):
                 ase.io.write(os.path.join(self.sanitized_strucs, fname), atoms)
 
@@ -381,7 +392,8 @@ class CatalystForge:
 
         return {
             **base_row,
-            "computed_binding_E": atoms_rlxd.info.get("computed_binding_E") if atoms_rlxd is not None else None,
+            # Set by relax() for every relaxed structure, including those above energy_cutoff.
+            "computed_binding_E": atoms.info.get("computed_binding_E") if atoms is not None else None,
             "binding_E_diff":     diff,
             **_threshold_flags(diff),
             **{k: (float(checks[k]) if checks[k] is not None else None) for k in _CHECK_KEYS},

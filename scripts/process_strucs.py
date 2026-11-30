@@ -300,7 +300,7 @@ def compute_composition_novelty(atoms: list, reference_atoms: list, composition_
 # A value of None means the check did not run for that structure (its stage was
 # disabled, or an earlier check already failed), so it is excluded from both the
 # numerator and the denominator — rates are conditional on the check running.
-_CHECK_KEYS = ["is_valid", "is_valid_base", "is_unique", "is_relaxed", "passed_all_checks"]
+_CHECK_KEYS = ["is_valid", "is_valid_base", "is_unique", "is_relaxed", "is_energy_stable", "passed_all_checks"]
 
 
 def summarize_results(rows: list[dict]) -> dict:
@@ -432,6 +432,7 @@ def parse_args():
     p.add_argument("--relax", default=False, action="store_true", help="Relax structures with the MLFF and report binding energies")
     p.add_argument("--n_strucs", type=int, default=None, help="Number of structures to process (default: all)")
     p.add_argument("--mlff_checkpoint", default="EquiformerV2-31M-S2EF-OC20-All+MD")
+    p.add_argument("--energy_cutoff", type=float, default=10.0, help="Max binding energy (eV) for is_energy_stable; relaxed structures above it are not written")
     p.add_argument("--fmax", type=float, default=0.05, help="Force convergence criterion (eV/Å)")
     p.add_argument("--steps", type=int, default=200, help="Max optimizer steps")
     p.add_argument("--catalyst_dist_cutoff", type=float, default=0.75, help="Catalyst inter-atom distance cutoff (fraction of covalent radii sum)")
@@ -505,6 +506,7 @@ def main(**kwargs):
             sanitize_otf=args.sanitize,
             dedupe_otf=args.dedupe,
             relax_otf=args.relax,
+            energy_cutoff=args.energy_cutoff,
             fmax=args.fmax,
             steps=args.steps,
             generated_strucs=None,  # only read on the opt_graph (OTF) path
