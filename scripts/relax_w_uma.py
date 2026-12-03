@@ -183,8 +183,14 @@ def run_gpu_process(gpu_id: int, tasks: list, num_workers: int, worker_kwargs: d
     """Load UMA once per process, then relax this process's share of the structures."""
     import os
 
+    import ray._private.services
     from fairchem.core import pretrained_mlip
     from fairchem.core.calculate import InferenceBatcher
+
+    # Ray picks the node IP by routing to the internet; on DeltaAI that is a public
+    # 141.142.x address the node cannot connect to itself, so the GCS never comes up.
+    # Single-node only, so bind Ray to loopback.
+    ray._private.services.node_ip_address_from_perspective = lambda *args, **kwargs: "127.0.0.1"
 
     try:
         if gpu_id >= 0:
