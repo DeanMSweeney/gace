@@ -1,8 +1,6 @@
-# GACE
+# Generative Adsorbate–Catalyst Engineer (GACE)
 
-**Generative Adsorbate–Catalyst Engineer.** A flow-matching model that generates catalyst + adsorbate structures de novo.
-
-![GACE](gace_logo.png)
+A flow-matching model that generates catalyst + adsorbate structures de novo.
 
 <p align="center">
   <img src="docs/assets/gace_build.gif" alt="GACE generating catalyst surfaces with N*, O* and NO2* adsorbates over flow time" width="100%">
