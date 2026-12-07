@@ -25,7 +25,7 @@ from gace.utils.builder import sample_prim_atom_counts
 from gace.utils.forge import CatalystForge
 import ase.io
 
-from omegaconf import ListConfig
+from omegaconf import DictConfig, ListConfig
 
 from typing import Any, Optional, Literal, Union, Tuple
 
@@ -94,7 +94,7 @@ class LightFlowMatch(LightningModule, Flow):
             accelerator: str="gpu",
             seed: int=42,
             num_prim_atoms: Optional[int]=None,
-            target_binding_energy: Optional[float]=None,
+            target_binding_energy: Optional[Any]=None,
             target_element: Optional[Any]=None,
             target_element_prob: float=0.5,
             num_generated_samples: int=1,
@@ -156,9 +156,31 @@ class LightFlowMatch(LightningModule, Flow):
                     seed=seed,
                 )
 
-        # None | scalar | [lo, hi]. A two-element range is normalised to a tuple
-        # here and resampled per batch in _draw_binding_energy().
-        if isinstance(target_binding_energy, (list, tuple, ListConfig)):
+        # None | scalar | [lo, hi] | {mean, std, clip?}. A two-element range is
+        # normalised to a tuple and a Gaussian spec to a plain dict; both are
+        # resampled per graph, per batch in _draw_target_binding_energy().
+        if isinstance(target_binding_energy, (dict, DictConfig)):
+            spec = dict(target_binding_energy)
+            unknown = set(spec) - {"mean", "std", "clip"}
+            if unknown or "mean" not in spec or "std" not in spec:
+                raise ValueError(
+                    "target_binding_energy as a Gaussian must be "
+                    "{mean: float, std: float, clip: [lo, hi] (optional)}, "
+                    f"got {spec}"
+                )
+            mean, std = float(spec["mean"]), float(spec["std"])
+            if std <= 0:
+                raise ValueError(f"target_binding_energy std must be > 0, got {std}")
+            clip = spec.get("clip")
+            if clip is not None:
+                clip = [float(v) for v in clip]
+                if len(clip) != 2 or clip[0] >= clip[1]:
+                    raise ValueError(
+                        f"target_binding_energy clip must be [lo, hi] with lo < hi, got {list(spec['clip'])}"
+                    )
+                clip = tuple(clip)
+            self.target_binding_energy = {"mean": mean, "std": std, "clip": clip}
+        elif isinstance(target_binding_energy, (list, tuple, ListConfig)):
             energy_bounds = [float(v) for v in target_binding_energy]
             if len(energy_bounds) != 2 or energy_bounds[0] >= energy_bounds[1]:
                 raise ValueError(
@@ -208,6 +230,25 @@ class LightFlowMatch(LightningModule, Flow):
         self.gen_slabs_memory: list = []
         self.num_slabs_checked: int = 0
        # ==============================================================================
+
+    def _draw_target_binding_energy(self, B: int, device, dtype) -> torch.Tensor:
+        """Per-graph target binding energies (eV) from sampler_cfg.target_binding_energy.
+
+        scalar           -> every graph gets the same value
+        (lo, hi)         -> each graph draws from U(lo, hi)
+        {mean, std, clip} -> each graph draws from N(mean, std), clamped to clip if set
+        """
+        target = self.target_binding_energy
+        if isinstance(target, dict):
+            energies = torch.randn(B, device=device, dtype=dtype) * target["std"] + target["mean"]
+            if target["clip"] is not None:
+                energies = energies.clamp(min=target["clip"][0], max=target["clip"][1])
+            return energies
+        if isinstance(target, tuple):
+            min_binding_energy, max_binding_energy = target
+            return torch.rand(B, device=device, dtype=dtype) \
+                * (max_binding_energy - min_binding_energy) + min_binding_energy
+        return torch.full((B,), float(target), device=device, dtype=dtype)
 
     def _build_target_props(self, f_prim) -> dict:
         """Build the target-property conditioning dict for the model forward pass.
@@ -369,15 +410,9 @@ class LightFlowMatch(LightningModule, Flow):
         B = int(data.batch.max().item()) + 1
         counts = sample_prim_atom_counts(B, data.pos.device, self.prim_atoms_hist, self.num_prim_atoms)
         
-        if isinstance(self.target_binding_energy, tuple):
-            # Range given: every graph draws its own target, redrawn each batch
-            min_binding_energy, max_binding_energy = self.target_binding_energy
-            data.ads_binding_energy = torch.rand(B, device=data.pos.device, dtype=data.pos.dtype) \
-                * (max_binding_energy - min_binding_energy) + min_binding_energy
-        elif self.target_binding_energy is not None:
-            data.ads_binding_energy = torch.ones(B, device=data.pos.device, dtype=data.pos.dtype) * self.target_binding_energy
-        #else: 
-        #data.ads_binding_energy = torch.normal(mean=_AVG_BINDING_ENERGY, std=_STD_BINDING_ENERGY, size=(B,), device=data.pos.device, dtype=data.pos.dtype)
+        # None (test.yaml default) keeps the dataset energies; otherwise override.
+        if self.target_binding_energy is not None:
+            data.ads_binding_energy = self._draw_target_binding_energy(B, data.pos.device, data.pos.dtype)
 
         opt_graph, gen_time = self._timed_sample(data=data, t=t, counts=counts)
         # Weighted by B so the epoch mean is per structure, not per batch.
@@ -430,15 +465,7 @@ class LightFlowMatch(LightningModule, Flow):
             raise ValueError("No target binding energy provided.")
 
         B = data.num_graphs
-        if isinstance(self.target_binding_energy, tuple):
-            # Range given: every graph draws its own target, redrawn each batch
-            min_binding_energy, max_binding_energy = self.target_binding_energy
-            data.ads_binding_energy = torch.rand(B, device=data.pos.device, dtype=torch.float32) \
-                * (max_binding_energy - min_binding_energy) + min_binding_energy
-        else:
-            data.ads_binding_energy = torch.full(
-                (B,), self.target_binding_energy, device=data.pos.device, dtype=torch.float32,
-            )
+        data.ads_binding_energy = self._draw_target_binding_energy(B, data.pos.device, torch.float32)
 
         t = torch.linspace(0., 1., self.hparams.num_integration_steps, device=data.pos.device, dtype=torch.float32)
         counts = sample_prim_atom_counts(B, data.pos.device, self.prim_atoms_hist, self.num_prim_atoms)

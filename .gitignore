@@ -83,3 +83,6 @@ DFT_VAL/
 results/
 
 pretrained_models.json
+oc20_unrelaxed_unique_surfaces
+local_scripts/
+results_staging/

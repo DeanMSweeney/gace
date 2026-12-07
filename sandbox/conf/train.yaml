@@ -6,11 +6,6 @@ defaults:
 # Model mode
 mode: train
 
-# path config 
-path_cfg: 
-  informed_priors: false
-  cfg_dropout_prob: 0.10
-
 # datasets
 oc20_train: "/datasets/factorized/train/dataset_processed.lmdb"
 oc20_val: "/datasets/factorized/val_id/dataset_processed.lmdb"
@@ -35,11 +30,11 @@ optim_cfg:
 # checkpointing/logging
 logger: true
 project: gace
-run_name: GACE-CFG
+run_name: GACE-rnd
 
 # restart run 
-ckpt_path: "checkpoints/GACE-CFG-epoch=126.ckpt"  
-resume_training: true
+ckpt_path: null
+resume_training: false
 run_id: 9zoj18kq  # log id from wandb
 strategy: ddp #_find_unused_parameters_true
 

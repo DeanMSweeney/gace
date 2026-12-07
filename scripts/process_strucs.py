@@ -300,7 +300,7 @@ def compute_composition_novelty(atoms: list, reference_atoms: list, composition_
 # A value of None means the check did not run for that structure (its stage was
 # disabled, or an earlier check already failed), so it is excluded from both the
 # numerator and the denominator — rates are conditional on the check running.
-_CHECK_KEYS = ["is_valid", "is_valid_base", "is_unique", "mlff_converged", "passed_all_checks"]
+_CHECK_KEYS = ["is_valid", "is_valid_base", "is_unique", "is_relaxed", "is_energy_stable", "passed_all_checks"]
 
 
 def summarize_results(rows: list[dict]) -> dict:
@@ -425,14 +425,14 @@ def parse_args():
     p.add_argument("--eval_uniqueness", default=False, action="store_true", help="Run structural uniqueness check")
     p.add_argument("--eval_novelty_against", nargs="+", default=None, help="One or more directories of reference structures (e.g. OC20); reports fraction of generated slabs absent from them")
     p.add_argument("--composition_tol", type=float, default=0.05, help="Max per-element atomic-fraction difference for two slabs (same element set) to count as the same composition, used by composition uniqueness and novelty")
-    p.add_argument("--rebuild_from_prim", default=True, action="store_true", help="For uniqueness/novelty, rebuild generated slabs from atoms.info's primitive cell and M instead of using stored positions")
-    p.add_argument("--surface_matcher", default=True, action="store_true", help="For uniqueness/novelty, canonicalize slabs (surface normal along +z) and match with SurfaceMatcher instead of StructureMatcher")
+    p.add_argument("--rebuild_from_prim", default=True, action=argparse.BooleanOptionalAction, help="For uniqueness/novelty, rebuild generated slabs from atoms.info's primitive cell and M instead of using stored positions (--no-rebuild_from_prim to use stored positions)")
+    p.add_argument("--surface_matcher", default=True, action=argparse.BooleanOptionalAction, help="For uniqueness/novelty, canonicalize slabs (surface normal along +z) and match with SurfaceMatcher instead of StructureMatcher (--no-surface_matcher for plain StructureMatcher)")
     p.add_argument("--sanitize", default=False, action="store_true", help="Run sanitisation checks")
-    p.add_argument("--dedupe", default=False, action="store_true", help="Mark duplicate slabs (records is_unique); requires --sanitize")
+    p.add_argument("--dedupe", default=False, action="store_true", help="Mark duplicate structures (records is_unique). With --sanitize, only valid structures are deduped; without it, every built structure is.")
     p.add_argument("--relax", default=False, action="store_true", help="Relax structures with the MLFF and report binding energies")
     p.add_argument("--n_strucs", type=int, default=None, help="Number of structures to process (default: all)")
     p.add_argument("--mlff_checkpoint", default="EquiformerV2-31M-S2EF-OC20-All+MD")
-    p.add_argument("--energy_cutoff", type=float, default=10.0, help="Max binding energy (eV)")
+    p.add_argument("--energy_cutoff", type=float, default=10.0, help="Max binding energy (eV) for is_energy_stable; relaxed structures above it are not written")
     p.add_argument("--fmax", type=float, default=0.05, help="Force convergence criterion (eV/Å)")
     p.add_argument("--steps", type=int, default=200, help="Max optimizer steps")
     p.add_argument("--catalyst_dist_cutoff", type=float, default=0.75, help="Catalyst inter-atom distance cutoff (fraction of covalent radii sum)")

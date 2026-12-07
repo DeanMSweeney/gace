@@ -4,6 +4,10 @@
 
 ![GACE](gace_logo.png)
 
+<p align="center">
+  <img src="docs/assets/gace_build.gif" alt="GACE generating catalyst surfaces with N*, O* and NO2* adsorbates over flow time" width="100%">
+</p>
+
 ## Overview
 
 Given an adsorbate and a target binding energy, GACE generates a catalyst bulk cell, its supercell matrix, and the adsorbate placement in a single flow. It is adapted from ZATOM-1, a 170M-parameter non-equivariant transformer, and fine-tuned on ~460k OC20 IS2RE configurations. Continuous quantities (positions, lattice, adsorbate geometry) follow a flow-matching path; atom types follow a masked discrete flow. Generated structures can be filtered for validity and relaxed with an OC20 MLFF.

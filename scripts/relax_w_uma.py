@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
-"""Relax .traj structures with UMA, filtered by adsorbate id, and save adsorption energies to CSV.
+"""Relax every .traj in a directory with UMA and record convergence and adsorption energy.
 
-Same selection interface as relax_by_ads.py — the filename->ads_id CSV from
-list_traj_by_ads.py picks which structures to relax — but the calculator is UMA
-(fairchem v2) instead of an OCPCalculator, and no gace.utils import is needed.
-
-Adsorption energy is computed the OC20 way, so it is directly comparable to the
-target_binding_E stored in atoms.info:
+Same recipe as the CatFlow relaxed_energies: UMA (fairchem v2), system and bare slab
+relaxed separately, and the adsorption energy computed the OC20 way so it is directly
+comparable to the target_binding_E stored in atoms.info:
 
     E_ads = E(relaxed slab+adsorbate) - E(relaxed bare slab) - sum(gas-phase refs)
 
-Outputs land in <out_dir>/ads_<id>/:
-    energies.csv  paired ads_<id>_adsorption_E / ads_<id>_target_E columns, one row per structure
-    details.csv   one row per structure with both relaxation energies, step counts and errors
+Only .traj files directly in --traj_dir are used (no subfolders). E_ads is recorded for
+every finished relaxation; is_energy_stable flags E_ads <= --energy_cutoff.
+
+Outputs in --out_dir:
+    details.csv   one row per structure: energies, convergence, steps, is_energy_stable, error
+    relaxed/      relaxed structures that converged and are energy-stable (--save_relaxed)
 
 Usage:
-    python scripts/relax_by_ads_uma.py \
-        --traj_dir for_uma/1_threshold \
-        --ads_map traj_by_ads.csv \
-        --ads_ids 5
+    python scripts/relax_w_uma.py --traj_dir ads_0 --out_dir ads_0/uma
 """
 
 import argparse
@@ -32,7 +29,6 @@ import statistics
 import sys
 from pathlib import Path
 
-import pandas as pd
 import torch
 from ase.constraints import FixAtoms
 from ase.io import read
@@ -50,10 +46,9 @@ OC20_GAS_PHASE_ENERGIES = {
     "N": -8.09079187764214,
 }
 
-# Written to details.csv; the wide energies.csv is built from a subset of these
+# Written to details.csv, one row per structure
 DETAIL_FIELDS = [
     "filename",
-    "ads_id",
     "adsorption_E",
     "target_binding_E",
     "binding_E_diff",
@@ -64,6 +59,7 @@ DETAIL_FIELDS = [
     "converged_slab",
     "steps_system",
     "steps_slab",
+    "is_energy_stable",
     "error",
 ]
 
@@ -90,7 +86,7 @@ def make_optimizer(name: str):
 # ---------------------------------------------------------------------------
 
 def process_single_traj(
-    task: tuple,
+    traj_path: str,
     batch_predict_unit=None,
     uma_task: str = "oc20",
     fmax: float = 0.05,
@@ -101,13 +97,11 @@ def process_single_traj(
 ) -> dict:
     from fairchem.core import FAIRChemCalculator
 
-    traj_path, ads_id = task
     traj_path = Path(traj_path)
 
     result = {field: None for field in DETAIL_FIELDS}
     result.update({
         "filename": traj_path.name,
-        "ads_id": ads_id,
         "converged_system": False,
         "converged_slab": False,
         "steps_system": 0,
@@ -158,17 +152,15 @@ def process_single_traj(
             "steps_slab": opt_slab.get_number_of_steps(),
         })
 
+        # Recorded for every finished relaxation; filter on is_energy_stable downstream.
         e_ads = e_sys_relaxed - e_slab_relaxed - e_adsorbate_ref
-        if abs(e_ads) > energy_cutoff:
-            result["error"] = f"|E_ads|={abs(e_ads):.3f} eV exceeds cutoff {energy_cutoff}"
-            return result
-
         result["adsorption_E"] = e_ads
+        result["is_energy_stable"] = e_ads <= energy_cutoff
         target_E = result["target_binding_E"]
         if target_E is not None:
             result["binding_E_diff"] = abs(e_ads - target_E)
 
-        if relaxed_dir is not None:
+        if relaxed_dir is not None and result["converged_system"] and result["is_energy_stable"]:
             out_path = Path(relaxed_dir) / traj_path.name
             out_path.parent.mkdir(parents=True, exist_ok=True)
             system.calc = None
@@ -191,8 +183,14 @@ def run_gpu_process(gpu_id: int, tasks: list, num_workers: int, worker_kwargs: d
     """Load UMA once per process, then relax this process's share of the structures."""
     import os
 
+    import ray._private.services
     from fairchem.core import pretrained_mlip
     from fairchem.core.calculate import InferenceBatcher
+
+    # Ray picks the node IP by routing to the internet; on DeltaAI that is a public
+    # 141.142.x address the node cannot connect to itself, so the GCS never comes up.
+    # Single-node only, so bind Ray to loopback.
+    ray._private.services.node_ip_address_from_perspective = lambda *args, **kwargs: "127.0.0.1"
 
     try:
         if gpu_id >= 0:
@@ -222,80 +220,49 @@ def run_gpu_process(gpu_id: int, tasks: list, num_workers: int, worker_kwargs: d
 
 
 # ---------------------------------------------------------------------------
-# Selection + reporting
+# Reporting
 # ---------------------------------------------------------------------------
 
-def load_ads_map(ads_map: Path, keep_ads_ids: set[int]) -> dict[str, int]:
-    """filename -> ads_id for files whose id parses as an int and is requested."""
-    ads_id_by_file = {}
-    with open(ads_map, newline="") as f:
-        for row in csv.DictReader(f):
-            try:
-                ads_id = int(row["ads_id"])
-            except ValueError:
-                continue  # no_sid / unreadable / sid_not_in_mapping labels
-            if ads_id in keep_ads_ids:
-                ads_id_by_file[row["filename"]] = ads_id
-    return ads_id_by_file
-
-
-def log_summary(rows: list[dict], ads_id: int) -> None:
-    diffs = [r["binding_E_diff"] for r in rows if r.get("binding_E_diff") is not None]
-    if not diffs:
-        log.info(f"ads_id={ads_id}: no structures with both an adsorption energy and a target")
-        return
-    log.info(
-        f"ads_id={ads_id}: n={len(diffs)} "
-        f"mean|dE|={statistics.mean(diffs):.4f} "
-        f"median|dE|={statistics.median(diffs):.4f} "
-        f"min={min(diffs):.4f} max={max(diffs):.4f} eV"
-    )
+def log_summary(rows: list[dict], energy_cutoff: float) -> None:
+    n = len(rows)
+    n_conv = sum(1 for r in rows if r["converged_system"])
+    n_stable = sum(1 for r in rows if r["converged_system"] and r["is_energy_stable"])
+    log.info(f"n={n}  converged_system={n_conv / n:.4f}  "
+             f"converged & E_ads<={energy_cutoff:g}={n_stable / n:.4f}  "
+             f"converged_slab={sum(1 for r in rows if r['converged_slab']) / n:.4f}  "
+             f"errors={sum(1 for r in rows if r['error'])}")
+    diffs = [r["binding_E_diff"] for r in rows
+             if r["converged_system"] and r["is_energy_stable"] and r["binding_E_diff"] is not None]
+    if diffs:
+        log.info(f"|dE| (converged & stable): mean={statistics.mean(diffs):.4f} "
+                 f"median={statistics.median(diffs):.4f} eV")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--traj_dir", type=Path, required=True, help="Directory containing .traj files")
-    parser.add_argument("--ads_map", type=Path, required=True, help="filename,ads_id CSV from list_traj_by_ads.py")
-    parser.add_argument("--ads_ids", type=int, nargs="+", required=True, help="Adsorbate ids to keep")
-    parser.add_argument("--out_dir", type=Path, default=Path("."),
-                        help="Root output directory; CSVs go in <out_dir>/ads_<id>/")
+    parser.add_argument("--traj_dir", type=Path, required=True,
+                        help="Directory of .traj files to relax (subfolders are ignored)")
+    parser.add_argument("--out_dir", type=Path, required=True, help="Directory for details.csv and relaxed/")
     parser.add_argument("--uma_model", type=str, default="uma-s-1p1", help="UMA checkpoint name")
     parser.add_argument("--uma_task", type=str, default="oc20", help="UMA task head")
     parser.add_argument("--fmax", type=float, default=0.05)
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--optimizer", type=str, default="LBFGS", choices=["BFGS", "LBFGS", "FIRE"])
     parser.add_argument("--energy_cutoff", type=float, default=10.0,
-                        help="Reject |E_ads| above this (eV), matching the CatFlow convention")
+                        help="is_energy_stable = E_ads <= this (eV)")
     parser.add_argument("--num_workers", type=int, default=32, help="Concurrent relaxations per GPU process")
     parser.add_argument("--num_gpus", type=int, default=None, help="GPUs to use (default: all available)")
     parser.add_argument("--cpu", action="store_true", help="Force CPU even if GPUs are visible")
     parser.add_argument("--save_relaxed", action="store_true",
-                        help="Write relaxed structures to <out_dir>/ads_<id>/relaxed/")
-    parser.add_argument("--keep_unconverged", action="store_true",
-                        help="Include unconverged relaxations in energies.csv (they are always in details.csv)")
+                        help="Write converged, energy-stable relaxed structures to <out_dir>/relaxed/")
     args = parser.parse_args()
 
-    keep_ads_ids = sorted(set(args.ads_ids))
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    relaxed_dir = str(args.out_dir / "relaxed") if args.save_relaxed else None
 
-    # One folder per run, named by the requested adsorbate id(s)
-    run_dir = args.out_dir / ("ads_" + "_".join(str(i) for i in keep_ads_ids))
-    run_dir.mkdir(parents=True, exist_ok=True)
-    relaxed_dir = str(run_dir / "relaxed") if args.save_relaxed else None
-
-    ads_id_by_file = load_ads_map(ads_map=args.ads_map, keep_ads_ids=set(keep_ads_ids))
-    log.info(f"{len(ads_id_by_file)} files in {args.ads_map} match the requested adsorbate ids")
-
-    tasks, missing = [], 0
-    for filename, ads_id in sorted(ads_id_by_file.items()):
-        traj_path = args.traj_dir / filename
-        if not traj_path.is_file():
-            missing += 1
-            continue
-        tasks.append((str(traj_path), ads_id))
-    if missing:
-        log.warning(f"{missing} listed files are not present under {args.traj_dir}, skipping")
+    tasks = sorted(str(p) for p in args.traj_dir.glob("*.traj"))
     if not tasks:
-        raise FileNotFoundError(f"No matching .traj files found under {args.traj_dir}")
+        raise FileNotFoundError(f"No .traj files directly in {args.traj_dir}")
 
     worker_kwargs = {
         "uma_model": args.uma_model,
@@ -331,40 +298,18 @@ def main():
         log.info(f"Relaxing {len(tasks)} structures on CPU, {args.num_workers} concurrent")
         all_results = run_gpu_process(-1, tasks, args.num_workers, dict(worker_kwargs))
 
-    all_results.sort(key=lambda r: (r["ads_id"], r["filename"]))
+    if len(all_results) != len(tasks):
+        raise RuntimeError(f"Got {len(all_results)} results for {len(tasks)} structures; a GPU process failed")
+    all_results.sort(key=lambda r: r["filename"])
 
-    details_path = run_dir / "details.csv"
+    details_path = args.out_dir / "details.csv"
     with open(details_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=DETAIL_FIELDS)
         writer.writeheader()
         for row in all_results:
             writer.writerow({k: row.get(k) for k in DETAIL_FIELDS})
     log.info(f"Wrote {details_path}: {len(all_results)} rows")
-
-    n_errors = sum(1 for r in all_results if r.get("error"))
-    n_unconverged = sum(1 for r in all_results if not (r.get("converged_system") and r.get("converged_slab")))
-    log.info(f"Errors: {n_errors}/{len(all_results)}  Unconverged: {n_unconverged}/{len(all_results)}")
-
-    # One CSV with paired columns per adsorbate id; ragged columns padded with NaN
-    columns = {}
-    for ads_id in keep_ads_ids:
-        rows = [
-            r for r in all_results
-            if r["ads_id"] == ads_id
-            and r.get("adsorption_E") is not None
-            and (args.keep_unconverged or (r["converged_system"] and r["converged_slab"]))
-        ]
-        log_summary(rows=rows, ads_id=ads_id)
-        columns[f"ads_{ads_id}_adsorption_E"] = [r["adsorption_E"] for r in rows]
-        # Appended in lockstep with energies so rows align across the paired columns
-        columns[f"ads_{ads_id}_target_E"] = [
-            r["target_binding_E"] if r["target_binding_E"] is not None else float("nan") for r in rows
-        ]
-
-    df = pd.DataFrame.from_dict(columns, orient="index").transpose()
-    energies_path = run_dir / "energies.csv"
-    df.to_csv(energies_path, index=False)
-    log.info(f"Wrote {energies_path}: " + ", ".join(f"{c}={df[c].notna().sum()}" for c in df.columns))
+    log_summary(rows=all_results, energy_cutoff=args.energy_cutoff)
 
 
 if __name__ == "__main__":

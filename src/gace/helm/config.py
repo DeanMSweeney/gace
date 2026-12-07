@@ -161,9 +161,13 @@ class SamplerConfig:
     target_binding_energy: Optional[Any] = None
     """Target adsorption binding energy (eV) for structure generation.
     Passed to the model as a conditioning signal during forge sampling.
-    Accepts either a scalar (every sample conditioned on the same energy) or a
-    two-element [lo, hi] list, in which case each graph in each batch draws its
-    own target from U(lo, hi)."""
+    Accepts one of:
+      - a scalar: every sample conditioned on the same energy;
+      - a two-element [lo, hi] list: each graph in each batch draws its own
+        target from U(lo, hi);
+      - a mapping {mean, std} with optional clip: [lo, hi]: each graph in each
+        batch draws its own target from N(mean, std), clamped to clip if given.
+    Leave as None in train/test to use the dataset energies."""
 
     target_element: Optional[Any] = None
     """Atomic number (1–99) to pin on one primitive atom per graph during forge

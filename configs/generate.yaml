@@ -7,7 +7,7 @@ num_workers: 8
 
 sampler_cfg:
   inputted_adsorbate: ads.vasp
-  target_binding_energy: -1.0
+  target_binding_energy: -1.0   # or [lo, hi] (uniform) or {mean: -1.5, std: 0.5, clip: [-4.0, 1.0]} (Gaussian)
   target_element: 29
   num_prim_atoms: 4
   num_integration_steps: 100
