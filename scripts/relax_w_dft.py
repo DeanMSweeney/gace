@@ -77,6 +77,9 @@ def main():
     parser.add_argument("--frame", type=int, default=-1, help="traj frame to use")
     parser.add_argument("--no_submit", action="store_true", help="write inputs only")
     parser.add_argument("--adslab_only", action="store_true", help="skip the clean slab relaxation")
+    parser.add_argument("--slab_dir", default=None,
+                        help="clean slabs as <stem>.traj (e.g. rebuilt from prim); "
+                             "default strips the adsorbate from the adslab")
     args = parser.parse_args()
 
     launch_dir = Path.cwd()
@@ -87,7 +90,10 @@ def main():
         adslab = prep_atoms(read(traj, index=args.frame))
         system_dir = out_dir / traj.stem
         if not args.adslab_only:
-            slab = adslab[adslab.get_tags() != 2]
+            if args.slab_dir:
+                slab = prep_atoms(read(Path(args.slab_dir) / traj.name))
+            else:
+                slab = adslab[adslab.get_tags() != 2]
             setup_and_submit(slab, system_dir / "slab", launch_dir, not args.no_submit, traj.stem, queued)
         setup_and_submit(adslab, system_dir / "adslab", launch_dir, not args.no_submit, traj.stem, queued)
 
