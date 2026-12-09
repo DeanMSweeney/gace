@@ -1,6 +1,6 @@
 import torch
 from torch import Tensor
-from torch_scatter import scatter
+from torch_geometric.utils import scatter
 import torch.nn.functional as F
 from torch_geometric.data import Data
 from torch_geometric.utils import to_dense_batch

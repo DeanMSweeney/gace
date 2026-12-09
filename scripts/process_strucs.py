@@ -431,7 +431,9 @@ def parse_args():
     p.add_argument("--dedupe", default=False, action="store_true", help="Mark duplicate structures (records is_unique). With --sanitize, only valid structures are deduped; without it, every built structure is.")
     p.add_argument("--relax", default=False, action="store_true", help="Relax structures with the MLFF and report binding energies")
     p.add_argument("--n_strucs", type=int, default=None, help="Number of structures to process (default: all)")
-    p.add_argument("--mlff_checkpoint", default="EquiformerV2-31M-S2EF-OC20-All+MD")
+    p.add_argument("--mlff_checkpoint", default="uma-s-1p1", help="UMA model name")
+    p.add_argument("--uma_task", default="oc20", help="UMA task head")
+    p.add_argument("--relax_workers", type=int, default=32, help="Concurrent relaxations sharing one UMA batcher")
     p.add_argument("--energy_cutoff", type=float, default=10.0, help="Max binding energy (eV) for is_energy_stable; relaxed structures above it are not written")
     p.add_argument("--fmax", type=float, default=0.05, help="Force convergence criterion (eV/Å)")
     p.add_argument("--steps", type=int, default=200, help="Max optimizer steps")
@@ -487,21 +489,21 @@ def main(**kwargs):
     if args.sanitize or args.relax or args.dedupe:
         from gace.utils.forge import CatalystForge
 
-        calculator = None
+        uma_batcher = None
         if args.relax:
-            from fairchem.core import OCPCalculator
-            from gace.utils.relaxation import Silent
-            log.info(f"Loading MLFF: {args.mlff_checkpoint}")
-            with Silent():
-                calculator = OCPCalculator(
-                    model_name=args.mlff_checkpoint,
-                    local_cache="./mlff_checkpoint_cache",
-                    cpu=args.cpu,
-                )
+            from gace.utils.relaxation import make_uma_batcher
+            log.info(f"Loading UMA: {args.mlff_checkpoint}/{args.uma_task}")
+            uma_batcher = make_uma_batcher(
+                uma_model=args.mlff_checkpoint,
+                device="cpu" if args.cpu else "cuda",
+                max_workers=args.relax_workers,
+            )
 
         cf = CatalystForge(
             batch_idx=0,
-            calculator=calculator,
+            uma_batcher=uma_batcher,
+            uma_model=args.mlff_checkpoint,
+            uma_task=args.uma_task,
             catalyst_dist_cutoff=args.catalyst_dist_cutoff,
             sanitize_otf=args.sanitize,
             dedupe_otf=args.dedupe,
@@ -517,6 +519,8 @@ def main(**kwargs):
             seed=args.seed,
         )
         rows = cf.fire()
+        if uma_batcher is not None:
+            uma_batcher.shutdown()
         sanitisation = summarize_results(rows)
 
     report = format_report(

@@ -45,7 +45,7 @@ from tqdm import tqdm
 # Allow imports from src/
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
-from fairchem.core.common.utils import pyg2_data_transform
+from gace.utils.lmdb_loader import pyg2_data_transform
 from gace.utils.utils import center_and_random_so3_rotation
 
 

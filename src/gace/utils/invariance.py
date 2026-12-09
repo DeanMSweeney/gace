@@ -11,7 +11,6 @@ import torch
 from torch import Tensor
 from torch_geometric.utils import to_dense_batch
 from typing import Optional
-from torch_linear_assignment import batch_linear_assignment
 from scipy.optimize import linear_sum_assignment
 
 
@@ -126,6 +125,9 @@ def batched_ot_align(
         source_aligned: (N_total, D) source with rows permuted per-graph so that
                         source_aligned[i] ≈ target[i] for every atom i
     """
+    # Compiled CUDA extension, only needed here (OT alignment is currently unused)
+    from torch_linear_assignment import batch_linear_assignment
+
     # Densify sparse atoms → (B, N_max, D) with boolean mask (True = real atom)
     target_dense, mask = to_dense_batch(target, batch)  # (B, N_max, D), (B, N_max)
     source_dense, _    = to_dense_batch(source, batch)  # (B, N_max, D)

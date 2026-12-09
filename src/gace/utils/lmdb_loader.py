@@ -12,6 +12,8 @@ LICENSE file in the root directory of this source tree.
 # 3. Computed shard lengths using brief open/close instead of persistent envs.
 # 4. Simplified global→local index mapping using `bisect_right`.
 # 5. Renamed class to `LazyLmdbDataset` for clarity; core data decoding unchanged.
+# 6. 12/26: plain torch Dataset with no fairchem dependency (registry, BaseDataset,
+#    sharding, transforms and key renaming were unused); pyg2_data_transform copied in.
 #
 # All OC20 behavior preserved; design now avoids heavy startup cost and reduces memory/I/O.
 # =============================================================================
@@ -20,41 +22,41 @@ from __future__ import annotations  # enable postponed type annotations
 
 import bisect                       # for binary-search on cumulative lengths
 import pickle                       # for deserializing stored entries
-from typing import TYPE_CHECKING, TypeVar
+from pathlib import Path
 
-import logging 
 import lmdb                         # LMDB environment bindings
 import numpy as np                  # numeric operations
-import torch                        # PyTorch core
-from torch_geometric.data import Batch, Data  # for collating Data objects
-
-from fairchem.core.common.registry import registry
-from fairchem.core.common.typing import assert_is_instance
-from fairchem.core.common.utils import pyg2_data_transform
-from fairchem.core.datasets._utils import rename_data_object_keys
-from fairchem.core.datasets.base_dataset import BaseDataset
-from fairchem.core.modules.transforms import DataTransforms
+import torch_geometric
+from torch.utils.data import Dataset
+from torch_geometric.data import Data
 
 from gace.utils.factorized_builders.pyg_converter import catflow_dict_to_pyg_data
 
-if TYPE_CHECKING:
-    from pathlib import Path
-    from torch_geometric.data.data import BaseData
 
-T_co = TypeVar("T_co", covariant=True)
+def pyg2_data_transform(data: Data) -> Data:
+    """Convert a Data object stored with PyG < 2.0 to the PyG 2 format.
+
+    Copied from fairchem-core 1.10 (MIT, Meta), fairchem/core/common/utils.py:
+    https://github.com/facebookresearch/fairchem/blob/fairchem_core-1.10.0/src/fairchem/core/common/utils.py
+    """
+    if torch_geometric.__version__ >= "2.0" and "_store" not in data.__dict__:
+        return Data(**{k: v for k, v in data.__dict__.items() if v is not None})
+    return data
 
 
-@registry.register_dataset("lmdb")
-@registry.register_dataset("single_point_lmdb")
-@registry.register_dataset("trajectory_lmdb")
+def _open_lmdb(path: Path) -> lmdb.Environment:
+    """Open an LMDB environment read-only with readahead disabled to prevent heavy prefetch."""
+    return lmdb.open(
+        str(path), subdir=False, readonly=True,
+        lock=False, readahead=False, meminit=False, max_readers=1
+    )
 
-class LazyLmdbDataset(BaseDataset):
-    """Dataset for OC20 LMDB tasks (S2EF, IS2RS, IS2RE)."""
 
-    def __init__(self, config) -> None:
-        super().__init__(config)  # sets self.paths from config
-        assert len(self.paths) == 1, f"{type(self)} requires a single src path"
-        self.path = self.paths[0]
+class LazyLmdbDataset(Dataset):
+    """Dataset over one .lmdb file or a directory of .lmdb shards (OC20 / CatFlow)."""
+
+    def __init__(self, src: str | Path) -> None:
+        self.path = Path(src)
         print(self.path)
 
         # choose one or multiple LMDB files
@@ -67,62 +69,25 @@ class LazyLmdbDataset(BaseDataset):
         # store paths; will lazy-open environments
         self.db_paths = db_paths
         self.envs = [None] * len(db_paths)
-        self._keys = []  # per-shard key counts
 
         # compute number of entries per shard without holding env open
-        total = 0
+        lengths = []
         for p in db_paths:
-            # open briefly for stats, with readahead disabled to avoid massive prefetch
-            env = lmdb.open(
-                str(p), subdir=False, readonly=True,
-                lock=False, readahead=False, meminit=False, max_readers=1
-            )
+            env = _open_lmdb(p)
             # read stored length key or fallback to stat
             length_entry = env.begin().get(b"length")
-            if length_entry is not None:
-                num = pickle.loads(length_entry)
-            else:
-                num = assert_is_instance(env.stat()["entries"], int)
+            num = pickle.loads(length_entry) if length_entry is not None else int(env.stat()["entries"])
             env.close()
-
-            self._keys.append(list(range(num)))
-            total += num
+            lengths.append(num)
 
         # build cumulative lengths for binary search
-        lengths = [len(k) for k in self._keys]
         self._keylen_cumulative = np.cumsum(lengths).tolist()
-        self.num_samples = total
-
-        # software sharding (optional)
-        self.sharded = False
-        if "shard" in self.config and "total_shards" in self.config:
-            self.sharded = True
-            idxs = range(self.num_samples)
-            shards = np.array_split(idxs, self.config["total_shards"])
-            self.indices = shards[self.config["shard"]]
-            self.num_samples = len(self.indices)
-
-        # transforms & key renaming
-        self.key_mapping = self.config.get("key_mapping")
-        self.transforms = DataTransforms(self.config.get("transforms", {}))
-
-    def connect_db(self, path: Path) -> lmdb.Environment:
-        """
-        Open an LMDB environment with readahead disabled to prevent heavy prefetch.
-        """
-        return lmdb.open(
-            str(path), subdir=False, readonly=True,
-            lock=False, readahead=False, meminit=False, max_readers=1
-        )
+        self.num_samples = sum(lengths)
 
     def __len__(self) -> int:
         return self.num_samples
 
-    def __getitem__(self, idx: int) -> T_co:
-        # apply software sharding if enabled
-        if self.sharded:
-            idx = self.indices[idx]
-
+    def __getitem__(self, idx: int) -> Data:
         # map global idx to shard index and local position
         shard_idx = bisect.bisect_right(self._keylen_cumulative, idx)
         prev = self._keylen_cumulative[shard_idx - 1] if shard_idx else 0
@@ -131,47 +96,20 @@ class LazyLmdbDataset(BaseDataset):
 
         # lazy-open the environment for this shard if needed
         if self.envs[shard_idx] is None:
-            self.envs[shard_idx] = self.connect_db(self.db_paths[shard_idx])
+            self.envs[shard_idx] = _open_lmdb(self.db_paths[shard_idx])
 
-        env = self.envs[shard_idx]
-        key = f"{self._keys[shard_idx][local_idx]}".encode("ascii")
-        raw = env.begin().get(key)  # zero-copy retrieval
-
-        # deserialize
+        raw = self.envs[shard_idx].begin().get(f"{local_idx}".encode("ascii"))  # zero-copy retrieval
         loaded_data = pickle.loads(raw)
-        
-        # check if it's a dictionary (from lmdb_builder) and convert to PyG Data
+
+        # dict (from lmdb_builder) -> PyG Data; older PyG Data -> PyG 2 format
         if isinstance(loaded_data, dict):
             if "primitive_slab" in loaded_data:
-                data = catflow_dict_to_pyg_data(loaded_data)
-            else:
-                raise RuntimeError(f"Incompatible dataset")
-        else:
-            # already a PyG Data object, apply pyg2 transform
-            data = pyg2_data_transform(loaded_data)
-        
-        # user-postprocessing
-        data = self.transforms(data)
-        if self.key_mapping:
-            data = rename_data_object_keys(data, self.key_mapping)
-
-        return data
+                return catflow_dict_to_pyg_data(loaded_data)
+            raise RuntimeError("Incompatible dataset")
+        return pyg2_data_transform(loaded_data)
 
     def __del__(self):
         # close any opened environments
         for env in self.envs:
             if env is not None:
                 env.close()
-
-def data_list_collater(
-    data_list: list[BaseData], otf_graph: bool = False, to_dict: bool = False
-) -> BaseData | dict[str, torch.Tensor]:
-    """Batch a list of PyG Data objects into one Batch."""
-    batch = Batch.from_data_list(data_list)
-    if not otf_graph:
-        try:
-            neighbors = [d.edge_index.shape[1] for d in data_list]
-            batch.neighbors = torch.tensor(neighbors)
-        except Exception:
-            logging.warning("Missing edge_index; set otf_graph=True")
-    return dict(batch.items()) if to_dict else batch
