@@ -182,8 +182,11 @@ def make_uma_batcher(uma_model: str, device: str, max_workers: int):
     from fairchem.core.calculate import InferenceBatcher
 
     ray._private.services.node_ip_address_from_perspective = lambda *args, **kwargs: "127.0.0.1"
-    predict_unit = pretrained_mlip.get_predict_unit(uma_model, device=device)
-    return InferenceBatcher(predict_unit, concurrency_backend_options={"max_workers": max_workers})
+    # get_predict_unit calls torch.manual_seed(41); restore the caller's RNG so sampling keeps cfg.seed
+    rng_devices = [torch.cuda.current_device()] if device == "cuda" else []
+    with torch.random.fork_rng(devices=rng_devices):
+        predict_unit = pretrained_mlip.get_predict_unit(uma_model, device=device)
+        return InferenceBatcher(predict_unit, concurrency_backend_options={"max_workers": max_workers})
 
 
 def relax_adslab_uma(
