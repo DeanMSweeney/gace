@@ -126,20 +126,34 @@ def _atoms_to_slab_structures(atoms, surface_matcher: bool, num_workers: int) ->
     return [s for s in structures if s is not None]
 
 
-def compute_uniqueness(atoms: list, surface_matcher: bool = False,
-                       num_workers: int = 8) -> dict:
+def compute_uniqueness(atoms: list, paths: list[str], surface_matcher: bool = False,
+                       num_workers: int = 8) -> tuple[dict, list[dict]]:
     """Batch structural uniqueness over a list of Atoms.
 
     Strips adsorbate (tags == 2), groups slabs via StructureMatcher (SurfaceMatcher on
-    canonicalized slabs with surface_matcher), and returns a uniqueness ratio dict
-    e.g. {'uniqueness (100)': 0.85}.
+    canonicalized slabs with surface_matcher). Returns a uniqueness ratio dict
+    e.g. {'uniqueness (100)': 0.85} and one row per slab with its group id,
+    representative (first member) and group size.
     """
-    structures = _atoms_to_slab_structures(atoms, surface_matcher=surface_matcher,
-                                           num_workers=num_workers)
+    structures = slab_structures_parallel(atoms, surface_matcher=surface_matcher,
+                                          num_workers=num_workers)
+    path_of = {id(s): p for p, s in zip(paths, structures, strict=True) if s is not None}
+    structures = [s for s in structures if s is not None]
     log.info(f"Grouping {len(structures)} slabs (single process)...")
     groups = _make_matcher(surface_matcher=surface_matcher).group_structures(structures)
+    rows = [{"path": path_of[id(s)], "group_id": gid, "representative": path_of[id(group[0])],
+             "group_size": len(group)}
+            for gid, group in enumerate(groups) for s in group]
     uniqueness = len(groups) / len(structures) if structures else 0.0
-    return {f"uniqueness ({len(structures)})": uniqueness}
+    return {f"uniqueness ({len(structures)})": uniqueness}, rows
+
+
+def write_uniqueness_csv(rows: list[dict], output_path: str) -> None:
+    with open(output_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["path", "group_id", "representative", "group_size"])
+        writer.writeheader()
+        writer.writerows(rows)
+    log.info(f"Per-file uniqueness groups written to {output_path}")
 
 
 def _frac(comp) -> dict:
@@ -444,6 +458,7 @@ def parse_args():
     p.add_argument("--relaxed_strucs", default="./relaxed_strucs", help="Output directory for relaxed structures")
     p.add_argument("--sanitized_strucs", default="./sanitized_strucs", help="Output directory for sanitized structures")
     p.add_argument("--output", default="./eval_report.txt", help="Path for output report")
+    p.add_argument("--uniqueness_csv", default="./uniqueness.csv", help="Per-file uniqueness groups CSV (written with --eval_uniqueness)")
     p.add_argument("--novelty_csv", default="./novelty.csv", help="Per-file novelty CSV (written with --eval_novelty_against)")
     return p.parse_args()
 
@@ -464,9 +479,12 @@ def main(**kwargs):
         gen_atoms = rebuild_slabs_parallel(gen_atoms, args.num_workers)
 
     # Uniqueness and novelty are pure post-processing passes over the loaded set.
-    uniqueness = compute_uniqueness(gen_atoms, surface_matcher=args.surface_matcher,
-                                    num_workers=args.num_workers) \
-        if args.eval_uniqueness else None
+    uniqueness = None
+    if args.eval_uniqueness:
+        uniqueness, uniqueness_rows = compute_uniqueness(gen_atoms, paths=gen_paths,
+                                                         surface_matcher=args.surface_matcher,
+                                                         num_workers=args.num_workers)
+        write_uniqueness_csv(rows=uniqueness_rows, output_path=args.uniqueness_csv)
     composition_uniqueness = compute_composition_uniqueness(gen_atoms, composition_tol=args.composition_tol,
                                                             num_workers=args.num_workers) \
         if args.eval_uniqueness else None
