@@ -10,10 +10,11 @@ import csv
 import glob
 import logging
 import os
+import pickle
 import statistics
 import time
 from functools import partial
-from multiprocessing import Pool
+from multiprocessing import Pool, get_context
 import pathlib
 
 import ase.io
@@ -23,6 +24,7 @@ from tqdm import tqdm
 from gace.utils.builder import rebuild_slab_from_prim
 from gace.utils.surface_matcher import SurfaceMatcher, canonical_repr
 from pymatgen.analysis.structure_matcher import StructureMatcher
+from pymatgen.core import Composition
 from pymatgen.io.ase import AseAtomsAdaptor
 
 log = logging.getLogger(__name__)
@@ -262,7 +264,7 @@ def compute_novelty(atoms: list, paths: list[str], reference_atoms: list,
 
 def write_novelty_csv(rows: list[dict], output_path: str) -> None:
     with open(output_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["path", "formula", "novel", "composition_novel"])
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     log.info(f"Per-file novelty written to {output_path}")
@@ -304,6 +306,126 @@ def compute_composition_novelty(atoms: list, reference_atoms: list, composition_
         "unique_gen_formulas": len(set(gen_formulas)),
         "ref_formulas": len(ref_fracs),
     }
+
+
+# --composition_prefilter path. Set before the fork pools start; workers inherit them.
+_PREFILTER_SURFACE_MATCHER = True
+_PREFILTER_MATCHER: "StructureMatcher | None" = None
+_PREFILTER_REFS: dict = {}
+
+
+def _slab_frac(atoms) -> dict:
+    """Atomic fractions of the slab atoms (tags != 2)."""
+    slab = atoms[atoms.get_tags() != 2]
+    return _frac(Composition(slab.get_chemical_formula()))
+
+
+def _reduced_slab(atoms):
+    """Slab only, centered, canonicalized (surface_matcher), reduced once so fit() can skip reduction."""
+    slab = atoms[atoms.get_tags() != 2]
+    slab.center(vacuum=20.0, axis=2)
+    s = canonical_repr(slab) if _PREFILTER_SURFACE_MATCHER else AseAtomsAdaptor().get_structure(slab)
+    return StructureMatcher._get_reduced_structure(s, primitive_cell=True, niggli=True)
+
+
+def _ref_comp_entry(path: str) -> tuple[str, dict]:
+    return path, _slab_frac(ase.io.read(path))
+
+
+def _ref_reduced(item: tuple[int, str]):
+    i, path = item
+    return i, _reduced_slab(ase.io.read(path))
+
+
+def _first_match(job):
+    """(gen index, structure, candidate ids) -> (gen index, matched ref id or None, n checked)."""
+    g, structure, cands = job
+    for n, i in enumerate(cands, start=1):
+        if _PREFILTER_MATCHER.fit(_PREFILTER_REFS[i], structure, skip_structure_reduction=True):
+            return g, i, n
+    return g, None, len(cands)
+
+
+def compute_novelty_prefiltered(atoms: list, paths: list[str], reference_dirs: list[str],
+                                composition_tol: float, surface_matcher: bool, num_workers: int,
+                                ref_cache: pathlib.Path | None = None,
+                                stored_atoms: list | None = None) -> tuple[dict, dict, list[dict]]:
+    """Structural and composition novelty against a large reference set (e.g. all OC20 surfaces).
+
+    A generated slab's candidates are the reference slabs with the same element set and every
+    fraction within composition_tol; a slab with none is composition-novel. Candidates are tried
+    closest composition first, stopping at the first structural match, and only candidate
+    references are built. Compositions come from the slab atoms (tags != 2) on both sides.
+    stored_atoms, aligned with atoms, are the structures before rebuild_from_prim; their slab
+    composition must equal the rebuilt one.
+    ref_cache: pickle of reference compositions, loaded if it exists, written otherwise.
+    Returns (novelty dict, composition-novelty dict, per-file rows).
+    """
+    global _PREFILTER_SURFACE_MATCHER, _PREFILTER_MATCHER
+    if len(atoms) != len(paths):
+        raise ValueError(f"atoms ({len(atoms)}) and paths ({len(paths)}) are misaligned")
+    _PREFILTER_SURFACE_MATCHER = surface_matcher
+    _PREFILTER_MATCHER = _make_matcher(surface_matcher=surface_matcher)
+    _PREFILTER_REFS.clear()
+    ctx = get_context("fork")
+
+    fracs = [_slab_frac(a) for a in atoms]
+    if stored_atoms is not None:
+        for path, a, frac in zip(paths, stored_atoms, fracs, strict=True):
+            stored = _slab_frac(a)
+            if not _comps_match(stored, frac, 1e-6):
+                raise ValueError(f"{path}: stored slab {stored} != rebuilt slab {frac}")
+
+    with ctx.Pool(num_workers) as pool:
+        gen_structures = list(tqdm(pool.imap(_reduced_slab, atoms, chunksize=8),
+                                   total=len(atoms), desc="Generated slabs"))
+        if ref_cache is not None and ref_cache.exists():
+            with open(ref_cache, "rb") as f:
+                refs = pickle.load(f)
+        else:
+            ref_files = collect_structure_files(reference_dirs)
+            refs = list(tqdm(pool.imap(_ref_comp_entry, ref_files, chunksize=64),
+                             total=len(ref_files), desc="Reference compositions"))
+            if ref_cache is not None:
+                with open(ref_cache, "wb") as f:
+                    pickle.dump(refs, f)
+    log.info(f"Novelty (prefiltered): {len(atoms)} generated vs {len(refs)} reference slabs")
+
+    buckets = {}
+    for i, (_, frac) in enumerate(refs):
+        buckets.setdefault(frozenset(frac), []).append(i)
+    cands = []
+    for frac in fracs:
+        hits = [i for i in buckets.get(frozenset(frac), []) if _comps_match(frac, refs[i][1], composition_tol)]
+        hits.sort(key=lambda i: max(abs(frac[k] - refs[i][1][k]) for k in frac))
+        cands.append(hits)
+    needed = sorted({i for c in cands for i in c})
+    log.info(f"{sum(map(len, cands))} candidate pairs, {len(needed)} reference slabs to build")
+
+    with ctx.Pool(num_workers) as pool:
+        for i, s in tqdm(pool.imap_unordered(_ref_reduced, [(i, refs[i][0]) for i in needed], chunksize=8),
+                         total=len(needed), desc="Reference structures"):
+            _PREFILTER_REFS[i] = s
+
+    jobs = [(g, gen_structures[g], cands[g]) for g in range(len(atoms)) if cands[g]]
+    results = {g: (None, 0) for g in range(len(atoms))}
+    with ctx.Pool(num_workers) as pool:
+        for g, hit, n in tqdm(pool.imap_unordered(_first_match, jobs), total=len(jobs), desc="Matching"):
+            results[g] = (hit, n)
+
+    rows = []
+    for g, (path, s) in enumerate(zip(paths, gen_structures)):
+        hit, n_checked = results[g]
+        rows.append({"path": path, "formula": s.composition.reduced_formula, "novel": hit is None,
+                     "composition_novel": not cands[g], "n_candidates": len(cands[g]),
+                     "n_checked": n_checked, "matched_ref": "" if hit is None else refs[hit][0]})
+    n = len(rows)
+    novelty = {f"novelty ({n})": sum(r["novel"] for r in rows) / n}
+    composition_novelty = {
+        f"composition_novelty ({n}, tol={composition_tol})": sum(r["composition_novel"] for r in rows) / n,
+        "ref_slabs": len(refs),
+    }
+    return novelty, composition_novelty, rows
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +562,8 @@ def parse_args():
     p.add_argument("--eval_novelty_against", nargs="+", default=None, help="One or more directories of reference structures (e.g. OC20); reports fraction of generated slabs absent from them")
     p.add_argument("--composition_tol", type=float, default=0.05, help="Max per-element atomic-fraction difference for two slabs (same element set) to count as the same composition, used by composition uniqueness and novelty")
     p.add_argument("--rebuild_from_prim", default=True, action=argparse.BooleanOptionalAction, help="For uniqueness/novelty, rebuild generated slabs from atoms.info's primitive cell and M instead of using stored positions (--no-rebuild_from_prim to use stored positions)")
+    p.add_argument("--composition_prefilter", default=False, action="store_true", help="For novelty, match each generated slab only against reference slabs within --composition_tol (closest first, stop at first match). Needed for large references such as all OC20 surfaces")
+    p.add_argument("--ref_cache", type=pathlib.Path, default=None, help="With --composition_prefilter, pickle of reference compositions; loaded if it exists, written otherwise")
     p.add_argument("--surface_matcher", default=True, action=argparse.BooleanOptionalAction, help="For uniqueness/novelty, canonicalize slabs (surface normal along +z) and match with SurfaceMatcher instead of StructureMatcher (--no-surface_matcher for plain StructureMatcher)")
     p.add_argument("--sanitize", default=False, action="store_true", help="Run sanitisation checks")
     p.add_argument("--dedupe", default=False, action="store_true", help="Mark duplicate structures (records is_unique). With --sanitize, only valid structures are deduped; without it, every built structure is.")
@@ -491,7 +615,14 @@ def main(**kwargs):
 
     novelty = None
     composition_novelty = None
-    if args.eval_novelty_against:
+    if args.eval_novelty_against and args.composition_prefilter:
+        novelty, composition_novelty, novelty_rows = compute_novelty_prefiltered(
+            gen_atoms, paths=gen_paths, reference_dirs=args.eval_novelty_against,
+            composition_tol=args.composition_tol, surface_matcher=args.surface_matcher,
+            num_workers=args.num_workers, ref_cache=args.ref_cache,
+            stored_atoms=[preloaded[p] for p in gen_paths] if args.rebuild_from_prim else None)
+        write_novelty_csv(rows=novelty_rows, output_path=args.novelty_csv)
+    elif args.eval_novelty_against:
         ref_files = collect_structure_files(args.eval_novelty_against)
         ref_atoms = list(load_atoms_parallel(ref_files, args.num_workers).values())
         novelty, novelty_rows = compute_novelty(gen_atoms, paths=gen_paths, reference_atoms=ref_atoms,
