@@ -81,7 +81,7 @@ With the defaults, structures are sanitized, deduplicated and relaxed with UMA, 
 
 ## Configuration
 
-The templates in [`configs/`](https://github.com/DeanMSweeney/gace/tree/main/configs) cover each mode. Copy the ones you need into `conf/` and pick one with `--config-name`.
+The examples in [`configs/`](https://github.com/DeanMSweeney/gace/tree/main/configs) cover each mode. Copy the ones you need into `conf/` and pick one with `--config-name`.
 
 - [`generate.yaml`](https://github.com/DeanMSweeney/gace/blob/main/configs/generate.yaml): generation for one adsorbate (POSCAR, target binding energy, number of samples, sampler and filtering options).
 - [`train.yaml`](https://github.com/DeanMSweeney/gace/blob/main/configs/train.yaml): training on the OC20 LMDBs (data paths, batch size, optimizer and loss weights, CFG dropout, W&B logging, checkpointing, DDP).
