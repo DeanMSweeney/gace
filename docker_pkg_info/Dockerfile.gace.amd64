@@ -1,6 +1,6 @@
-# GACE on UMA (fairchem-core v2) for arm64 / GH200.
+# GACE on UMA (fairchem-core v2) for amd64 / x86_64.
 #
-# Built on the UMA image (Dockerfile.uma.arm64: cuda 12.9 base, torch 2.8.0+cu129, fairchem-core 2.21.0,
+# Built on the UMA image (Dockerfile.uma.amd64: cuda 12.9 base, torch 2.8.0+cu129, fairchem-core 2.21.0,
 # Python 3.12). That image sets PIP_CONSTRAINT to pin torch==2.8.0+cu129, so nothing below can replace it.
 #
 # Adds GACE's pure-Python dependencies. No torch_scatter/torch_sparse/torch_cluster (GACE uses
@@ -10,10 +10,10 @@
 # LR schedulers. lmdb comes from fairchem (pins <= 1.7.3), not gace3.sif's 2.2.
 #
 # GACE itself is not installed: jobs mount the repo at /workspace and PYTHONPATH points at its src/.
-# The old images (gace2/gace3.sif, Dockerfile.arm64) stay for the fairchem v1 scripts.
+# The old images (gace2/gace3.sif, Dockerfile.amd64) stay for the fairchem v1 scripts.
 #
-# Build: docker build --platform linux/arm64 -f Dockerfile.gace-uma.arm64 -t deanmsweeney/adsflow:gace_uma_arm64.0 .
-FROM deanmsweeney/adsflow:uma_arm64.0
+# Build: docker build --platform linux/amd64 -f Dockerfile.gace.amd64 -t deanmsweeney/adsflow:gace_amd64.0 .
+FROM deanmsweeney/adsflow:uma_amd64.0
 
 RUN pip install --no-cache-dir \
     torch_geometric==2.6.0 \

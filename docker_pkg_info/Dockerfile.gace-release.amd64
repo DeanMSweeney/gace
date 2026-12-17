@@ -1,0 +1,25 @@
+# GACE release image for amd64: the gace image with GACE pip-installed, so it runs without a clone.
+#
+# Installed non-editable from src/ + setup.py. PYTHONPATH is cleared (gace sets it to
+# /workspace/src) so the installed copy is used even when a clone is mounted at /workspace.
+# To develop against a mounted clone instead, run with -e PYTHONPATH=/workspace/src.
+#
+# Build from the repo root:
+# docker build --platform linux/amd64 -f docker_pkg_info/Dockerfile.gace-release.amd64 -t deanmsweeney/adsflow:gace_release_amd64.0 .
+FROM deanmsweeney/adsflow:gace_amd64.0
+
+COPY setup.py /opt/gace/setup.py
+COPY src /opt/gace/src
+RUN pip install --no-cache-dir --no-deps /opt/gace
+ENV PYTHONPATH=
+
+# Fail the build if GACE or its entry points don't import from the installed package
+RUN python -c "\
+import gace; \
+from gace.helm.cli import main; \
+from gace.models.TFT.transformer_module import TransformerModule; \
+print('ok: gace from', gace.__file__)"
+
+WORKDIR /workspace
+
+CMD ["bash"]
