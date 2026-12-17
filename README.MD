@@ -3,7 +3,10 @@
 A flow-matching model that generates catalyst + adsorbate structures de novo.
 
 <p align="center">
-  <img src="docs/assets/gace_build.gif" alt="GACE generating catalyst surfaces with N*, O* and NO2* adsorbates over flow time" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gace_build_dark.webp">
+    <img src="docs/assets/gace_build_light.webp" alt="GACE generating catalyst surfaces with N*, O* and NO2* adsorbates over flow time" width="100%">
+  </picture>
 </p>
 
 ## Overview
