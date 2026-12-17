@@ -233,7 +233,7 @@ class SamplerConfig:
     A pair is flagged as clashing if its distance is below catalyst_dist_cutoff * (r_i + r_j).
     Lower values are more permissive; higher values are stricter."""
 
-    dedupe_otf: bool = False
+    dedupe_otf: bool = True
     """Run on-the-fly structural diversity filtering during generation.
     When True, each newly generated slab is matched (StructureMatcher) against the
     running record of unique slabs; duplicates are marked is_unique=False (which
@@ -243,7 +243,7 @@ class SamplerConfig:
 
     # ==================== MLFF Relaxation ====================
 
-    relax_otf: bool = False
+    relax_otf: bool = True
     """Whether to run MLFF relaxation on-the-fly after generation"""
 
     mlff_checkpoint: str = "uma-s-1p1"
@@ -369,7 +369,7 @@ class Config:
 
     # ==================== DataLoader Settings ====================
 
-    batch_size: int = 1
+    batch_size: int = 1000
     """Number of structures per batch
     - Larger batches: more stable gradients, higher GPU memory usage
     - Smaller batches: more noise, can help generalization
