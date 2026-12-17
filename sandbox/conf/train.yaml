@@ -36,5 +36,7 @@ run_name: GACE-rnd
 ckpt_path: null
 resume_training: false
 run_id: 9zoj18kq  # log id from wandb
-strategy: ddp #_find_unused_parameters_true
+
+#parallelization
+strategy: ddp_find_unused_parameters_true
 
