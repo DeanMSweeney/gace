@@ -236,8 +236,8 @@ def main(cfg: Config) -> None:
             pin_memory=pin_memory,
         )
         
-    # One UMA batcher per process is only tested on a single device
-    if cfg.sampler_cfg.relax_otf and (cfg.devices != 1 or cfg.num_nodes != 1):
+    # One UMA batcher per process is only tested on a single device (training never relaxes)
+    if cfg.mode in ("eval", "generate") and cfg.sampler_cfg.relax_otf and (cfg.devices != 1 or cfg.num_nodes != 1):
         raise ValueError("relax_otf requires devices=1 and num_nodes=1 (one UMA batcher per run)")
 
     # === Lightning Module Setup ===
