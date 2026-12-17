@@ -18,8 +18,7 @@ from transformers import get_cosine_schedule_with_warmup, get_polynomial_decay_s
 from tqdm import tqdm
 
 from gace.utils.path import Flow
-from gace.utils.relaxation import Silent
-from fairchem.core import OCPCalculator
+from gace.utils.relaxation import make_uma_batcher
 from gace.utils.tft.tft_wrapper import PyGToTensorDict
 from gace.utils.builder import sample_prim_atom_counts
 from gace.utils.forge import CatalystForge
@@ -91,6 +90,8 @@ class LightFlowMatch(LightningModule, Flow):
             num_integration_steps: int=1,
             relax_otf: bool=False,
             mlff_checkpoint: Optional[str]=None,
+            uma_task: str="oc20",
+            relax_workers: int=32,
             accelerator: str="gpu",
             seed: int=42,
             num_prim_atoms: Optional[int]=None,
@@ -116,7 +117,7 @@ class LightFlowMatch(LightningModule, Flow):
         # Save hyperparameters for logging and checkpointing (ignoring model-specific args)
         self.save_hyperparameters(ignore=["model", "variant", "mode", \
             "track_grad_norms", "generated_strucs", "relaxed_strucs", "sanitized_strucs", "config_vasp", \
-            "write_eval_metrics", "relax_otf", "mlff_checkpoint", \
+            "write_eval_metrics", "relax_otf", "mlff_checkpoint", "uma_task", "relax_workers", \
             "accelerator", "seed", "num_prim_atoms"])
 
         # Model and training configuration
@@ -146,15 +147,10 @@ class LightFlowMatch(LightningModule, Flow):
         self.mlff_checkpoint = mlff_checkpoint
         self.ads_integrity_threshold = ads_integrity_threshold
 
-        self._mlff_calculator = None
-        if relax_otf and mlff_checkpoint is not None:
-            with Silent():
-                self._mlff_calculator = OCPCalculator(
-                    model_name=mlff_checkpoint,
-                    local_cache="./mlff_checkpoint_cache",
-                    cpu=(accelerator == "cpu"),
-                    seed=seed,
-                )
+        self.uma_task = uma_task
+        self.relax_workers = relax_workers
+        # UMA InferenceBatcher; built at test/predict epoch start, shut down at epoch end
+        self._uma_batcher = None
 
         # None | scalar | [lo, hi] | {mean, std, clip?}. A two-element range is
         # normalised to a tuple and a Gaussian spec to a plain dict; both are
@@ -425,7 +421,9 @@ class LightFlowMatch(LightningModule, Flow):
             opt_graph=opt_graph,
             binding_energies=binding_energies,
             batch_idx=batch_idx,
-            calculator=self._mlff_calculator,
+            uma_batcher=self._uma_batcher,
+            uma_model=self.mlff_checkpoint,
+            uma_task=self.uma_task,
             relax_otf=self.relax_otf,
             catalyst_dist_cutoff=self.catalyst_dist_cutoff,
             generated_strucs=self.generated_strucs,
@@ -476,7 +474,9 @@ class LightFlowMatch(LightningModule, Flow):
             opt_graph=opt_graph,
             binding_energies=binding_energies,
             batch_idx=batch_idx,
-            calculator=self._mlff_calculator,
+            uma_batcher=self._uma_batcher,
+            uma_model=self.mlff_checkpoint,
+            uma_task=self.uma_task,
             relax_otf=self.relax_otf,
             catalyst_dist_cutoff=self.catalyst_dist_cutoff,
             generated_strucs=self.generated_strucs,
@@ -526,6 +526,22 @@ class LightFlowMatch(LightningModule, Flow):
         self.gen_slabs_memory.clear()
         self.num_slabs_checked = 0
 
+    # ==================== UMA batcher lifecycle ====================
+
+    def _start_uma_batcher(self):
+        """Load UMA once per test/predict epoch when relax_otf is on (never in training)."""
+        if self.relax_otf:
+            self._uma_batcher = make_uma_batcher(
+                uma_model=self.mlff_checkpoint,
+                device="cpu" if self.accelerator == "cpu" else "cuda",
+                max_workers=self.relax_workers,
+            )
+
+    def _stop_uma_batcher(self):
+        if self._uma_batcher is not None:
+            self._uma_batcher.shutdown()
+            self._uma_batcher = None
+
     def _run_uniqueness(self) -> dict | None:
         """Uniqueness over every valid structure generated this run.
 
@@ -539,8 +555,10 @@ class LightFlowMatch(LightningModule, Flow):
 
     def on_test_epoch_start(self):
         self._reset_uniqueness_memory()
+        self._start_uma_batcher()
 
     def on_test_epoch_end(self):
+        self._stop_uma_batcher()
         uniqueness = self._run_uniqueness()
         if uniqueness is not None:
             for key, val in uniqueness.items():
@@ -548,8 +566,10 @@ class LightFlowMatch(LightningModule, Flow):
 
     def on_predict_epoch_start(self):
         self._reset_uniqueness_memory()
+        self._start_uma_batcher()
 
     def on_predict_epoch_end(self):
+        self._stop_uma_batcher()
         uniqueness = self._run_uniqueness()
         if uniqueness is not None:
             for key, val in uniqueness.items():

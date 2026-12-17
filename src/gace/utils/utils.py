@@ -279,7 +279,7 @@ def center_and_random_so3_rotation(ref_pos: Tensor, ads_batch: Tensor, B: int) -
     Returns:
         (N_ads, 3) centered and randomly rotated positions.
     """
-    from torch_scatter import scatter
+    from torch_geometric.utils import scatter
 
     com = scatter(ref_pos, ads_batch, dim=0, dim_size=B, reduce="mean")  # (B, 3)
     centered = ref_pos - com[ads_batch]                                   # (N_ads, 3)

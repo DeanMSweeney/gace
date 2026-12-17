@@ -246,8 +246,14 @@ class SamplerConfig:
     relax_otf: bool = False
     """Whether to run MLFF relaxation on-the-fly after generation"""
 
-    mlff_checkpoint: str = "EquiformerV2-31M-S2EF-OC20-All+MD"
-    """MLFF checkpoint for post-generation relaxation and evaluation."""
+    mlff_checkpoint: str = "uma-s-1p1"
+    """UMA model name (fairchem v2 pretrained_mlip) for on-the-fly relaxation."""
+
+    uma_task: str = "oc20"
+    """UMA task head used for relaxation (oc20 = adslab energies)."""
+
+    relax_workers: int = 32
+    """Concurrent relaxations sharing one UMA InferenceBatcher."""
 
 
 @dataclass

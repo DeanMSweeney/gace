@@ -1,0 +1,55 @@
+# GACE on UMA (fairchem-core v2) for arm64 / GH200.
+#
+# Built on the UMA image (Dockerfile.uma.arm64: cuda 12.9 base, torch 2.8.0+cu129, fairchem-core 2.21.0,
+# Python 3.12). That image sets PIP_CONSTRAINT to pin torch==2.8.0+cu129, so nothing below can replace it.
+#
+# Adds GACE's pure-Python dependencies. No torch_scatter/torch_sparse/torch_cluster (GACE uses
+# torch_geometric.utils.scatter) and no torch_linear_assignment (only imported inside the unused OT
+# alignment). Versions follow gace3.sif where they work with numpy 2 / Python 3.12; pandas is kept < 3
+# (gace3.sif has 2.2). transformers is newer (gace3.sif's 4.42 needs numpy < 2); GACE only uses its
+# LR schedulers. lmdb comes from fairchem (pins <= 1.7.3), not gace3.sif's 2.2.
+#
+# GACE itself is not installed: jobs mount the repo at /workspace and PYTHONPATH points at its src/.
+# The old images (gace2/gace3.sif, Dockerfile.arm64) stay for the fairchem v1 scripts.
+#
+# Build: docker build --platform linux/arm64 -f Dockerfile.gace-uma.arm64 -t deanmsweeney/adsflow:gace_uma_arm64.0 .
+FROM deanmsweeney/adsflow:uma_arm64.0
+
+RUN pip install --no-cache-dir \
+    torch_geometric==2.6.0 \
+    lightning==2.6.5 \
+    pytorch-lightning==2.6.5 \
+    torchdiffeq==0.2.5 \
+    torch_ema==0.3 \
+    tensordict==0.12.4 \
+    "transformers>=4.45" \
+    pymatgen==2025.10.7 \
+    mendeleev==1.0.0 \
+    beartype==0.22.9 \
+    jaxtyping==0.3.7 \
+    environs==15.0.1 \
+    rich==13.7.1 \
+    joblib==1.4.2 \
+    wandb==0.27.0 \
+    safetensors \
+    matplotlib \
+    "pandas<3"
+
+# Same guard as the UMA image (torch unchanged, CUDA build, numpy/torch ABI agree), plus the
+# packages GACE imports at startup.
+RUN python -c "\
+import numpy, torch; \
+assert torch.__version__ == '2.8.0+cu129', f'torch was replaced: {torch.__version__}'; \
+assert torch.version.cuda is not None, 'torch is a CPU-only build'; \
+torch.from_numpy(numpy.zeros(1)); \
+import torch_geometric, lightning, pytorch_lightning, torchdiffeq, tensordict, pymatgen, safetensors; \
+from torch_geometric.utils import scatter; \
+from fairchem.core import FAIRChemCalculator, pretrained_mlip; \
+print('ok: torch', torch.__version__, '| numpy', numpy.__version__, '| pyg', torch_geometric.__version__)"
+
+RUN pip check
+
+ENV PYTHONPATH=/workspace/src
+WORKDIR /workspace
+
+CMD ["bash"]

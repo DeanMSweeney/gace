@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import ase.io
 from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms
 from ase.data import covalent_radii
 from pymatgen.analysis.structure_matcher import StructureMatcher
@@ -14,7 +15,7 @@ from pymatgen.io.ase import AseAtomsAdaptor
 from tqdm import tqdm
 
 from gace.utils.builder import build_slab_adsorbate, lattice_params_to_matrix
-from gace.utils.relaxation import relax_w_mlff
+from gace.utils.relaxation import relax_adslab_uma
 
 _CSV_DECIMALS = 6
 _FMT = f".{_CSV_DECIMALS}f"
@@ -45,6 +46,11 @@ _CRITERIA_KEYS = (
     "ads_dist_ok",
     "cat_ads_dist_ok",
 )
+
+# UMA relaxation details, recorded per structure in the CSV row and on atoms.info.
+# Energies are set only when both the adslab and the slab converged.
+_UMA_ENERGY_KEYS = ("E_adslab_relaxed", "E_slab_relaxed", "E_adsorbate_ref")
+_UMA_CONVERGENCE_KEYS = ("is_adslab_converged", "is_slab_converged", "steps_adslab", "steps_slab")
 
 
 def _passed_all_checks(checks: dict) -> bool:
@@ -96,7 +102,7 @@ class CatalystForge:
     def __init__(
         self,
         batch_idx: int,
-        calculator,
+        uma_batcher,
         catalyst_dist_cutoff: float,
         generated_strucs: str | None,
         relaxed_strucs: str | None,
@@ -114,12 +120,17 @@ class CatalystForge:
         seed: int = 42,
         fmax: float = 0.05,
         steps: int = 200,
+        uma_model: str = "uma-s-1p1",
+        uma_task: str = "oc20",
     ):
         self.opt_graph = opt_graph
         self.preloaded_atoms = preloaded_atoms
         self.binding_energies = binding_energies
         self.batch_idx = batch_idx
-        self.calculator = calculator
+        # InferenceBatcher from make_uma_batcher (None when relax_otf is off)
+        self.uma_batcher = uma_batcher
+        self.uma_model = uma_model
+        self.uma_task = uma_task
         self.relax_otf = relax_otf
         self.catalyst_dist_cutoff = catalyst_dist_cutoff
         self.generated_strucs = generated_strucs
@@ -250,40 +261,61 @@ class CatalystForge:
             "cat_ads_dist_ok":   cat_ads_dist_ok,
         }
 
-    def relax(self, atoms: Atoms | None) -> Atoms | None:
-        """Relax with the MLFF and record is_relaxed / is_energy_stable on atoms.info.
+    def relax_batch(self, atoms_list: list[Atoms]) -> list[dict | None]:
+        """Relax all structures concurrently; InferenceBatcher shares GPU batches across them.
 
-        is_relaxed: the optimizer converged and the energy could be extracted.
-        is_energy_stable: computed binding energy <= energy_cutoff (set only when relaxed).
-        Only structures passing both are returned (and so written); the energy of a
-        relaxed structure above the cutoff is still kept on atoms.info for the CSV.
-        Sole writer of these flags; it never touches is_valid.
+        A structure whose relaxation raises gets None (logged), so one failure never
+        fails the batch.
         """
-        atoms_rlxd, converged = relax_w_mlff(
-            atoms=atoms,
-            calculator=self.calculator,
-            fmax=self.fmax,
-            steps=self.steps,
-            optimizer="BFGS",
-        )
+        def relax_one(atoms: Atoms) -> dict | None:
+            try:
+                return relax_adslab_uma(
+                    atoms=atoms,
+                    predict_unit=self.uma_batcher.batch_predict_unit,
+                    uma_model=self.uma_model,
+                    uma_task=self.uma_task,
+                    fmax=self.fmax,
+                    steps=self.steps,
+                )
+            except Exception as e:
+                logging.warning(f"[relax] {atoms.info.get('fname')}: {e}")
+                return None
 
-        if not converged or atoms_rlxd is None:
+        if not atoms_list:
+            return []
+        return list(self.uma_batcher.executor.map(relax_one, atoms_list))
+
+    def relax(self, atoms: Atoms, result: dict | None) -> Atoms | None:
+        """Record a relax_adslab_uma result on atoms.info and return the structure to write.
+
+        is_relaxed: the adslab and the slab both converged (False if relaxation raised).
+        is_energy_stable: computed binding energy <= energy_cutoff (set only when relaxed).
+        Energies are recorded only for relaxed structures; convergence flags and step
+        counts whenever the relaxation finished. Only structures passing both flags are
+        returned (and so written). Sole writer of these flags; it never touches is_valid.
+        """
+        if result is None:
             atoms.info["is_relaxed"] = False
             return None
 
-        try:
-            computed_E = atoms_rlxd.get_potential_energy()
-        except Exception as e:
-            logging.warning(f"Energy extraction failed for {atoms.info.get('fname')}: {e}")
-            atoms.info["is_relaxed"] = False
+        for k in _UMA_CONVERGENCE_KEYS:
+            atoms.info[k] = result[k]
+        atoms.info["is_relaxed"] = result["is_adslab_converged"] and result["is_slab_converged"]
+        if not atoms.info["is_relaxed"]:
             return None
 
-        atoms.info["is_relaxed"] = True
+        computed_E = result["computed_binding_E"]
+        for k in _UMA_ENERGY_KEYS:
+            atoms.info[k] = result[k]
         atoms.info["computed_binding_E"] = computed_E
         atoms.info["is_energy_stable"] = computed_E <= self.energy_cutoff
         if not atoms.info["is_energy_stable"]:
             return None
 
+        atoms_rlxd = result["adslab"]
+        # Detach UMA: keep the final energy/forces for writing
+        atoms_rlxd.calc = SinglePointCalculator(atoms_rlxd, energy=result["E_adslab_relaxed"],
+                                                forces=atoms_rlxd.get_forces())
         atoms_rlxd.info["is_relaxed"] = True
         atoms_rlxd.info["is_energy_stable"] = True
         atoms_rlxd.info["computed_binding_E"] = computed_E
@@ -325,29 +357,14 @@ class CatalystForge:
             self.gen_slabs_memory.append(reduced_pymg_struc)
         return is_unique
 
-    def _process_built_struc(
-        self,
-        atoms: Atoms | None,
-        fname: str | None,
-        target_E: float | None,
-    ) -> dict:
-        """Run every enabled check on one structure, write it, and return its row.
+    def _check_struc(self, atoms: Atoms | None, fname: str | None) -> tuple[dict, dict]:
+        """Pass 1: build/sanitize/dedupe checks on one structure (no relaxation).
 
-        The row carries the same keys in every mode (checks that did not run are
-        None), so the CSV schema frozen by fire() is stable.
+        Writes the generated or sanitized file when relax_otf is off. Returns
+        (checks, criteria); relaxation is filled in by pass 2 in fire().
         """
-        threshold_cols = {f"within_{m}T": None for m in _THRESHOLD_MULTIPLIERS}
-        base_row = {
-            "fname":              fname,
-            "target_binding_E":   target_E,
-            "computed_binding_E": None,
-            "binding_E_diff":     None,
-            **threshold_cols,
-        }
-
         checks: dict = dict.fromkeys(_CHECK_KEYS, None)
         criteria: dict = dict.fromkeys(_CRITERIA_KEYS, None)
-        atoms_rlxd = None
         checks["is_built"] = atoms is not None
 
         if atoms is None:
@@ -370,14 +387,26 @@ class CatalystForge:
             if self.dedupe_otf and checks["is_valid"] is not False:
                 checks["is_unique"] = self.purge_duplicates_otf(atoms=atoms)
 
-            # Relax only what has passed every check so far.
-            if self.relax_otf and _passed_all_checks(checks):
-                atoms_rlxd = self.relax(atoms=atoms)
-                checks["is_relaxed"] = atoms.info.get("is_relaxed")
-                checks["is_energy_stable"] = atoms.info.get("is_energy_stable")
-            elif self.sanitize_otf and _passed_all_checks(checks):
+            # With relax_otf, survivors are relaxed together in fire(); otherwise write them now.
+            if not self.relax_otf and self.sanitize_otf and _passed_all_checks(checks):
                 ase.io.write(os.path.join(self.sanitized_strucs, fname), atoms)
 
+        return checks, criteria
+
+    def _build_row(
+        self,
+        atoms: Atoms | None,
+        fname: str | None,
+        target_E: float | None,
+        checks: dict,
+        criteria: dict,
+        atoms_rlxd: Atoms | None,
+    ) -> dict:
+        """Pass 2: write the relaxed structure (if any) and return the CSV row.
+
+        The row carries the same keys in every mode (checks that did not run are
+        None), so the CSV schema frozen by fire() is stable.
+        """
         passed = _passed_all_checks(checks)
 
         if atoms_rlxd is not None:
@@ -390,16 +419,21 @@ class CatalystForge:
         else:
             diff = None
 
+        info = atoms.info if atoms is not None else {}
         return {
-            **base_row,
-            # Set by relax() for every relaxed structure, including those above energy_cutoff.
-            "computed_binding_E": atoms.info.get("computed_binding_E") if atoms is not None else None,
+            "fname":              fname,
+            "target_binding_E":   target_E,
+            # Set by relax() for every converged structure, including those above energy_cutoff.
+            "computed_binding_E": info.get("computed_binding_E"),
             "binding_E_diff":     diff,
             **_threshold_flags(diff),
             **{k: (float(checks[k]) if checks[k] is not None else None) for k in _CHECK_KEYS},
             "passed_all_checks":  float(passed),
             # Per-criterion breakdown behind is_valid / is_valid_base; CSV only.
             **{k: (float(criteria[k]) if criteria[k] is not None else None) for k in _CRITERIA_KEYS},
+            # UMA relaxation details; None when not relaxed (energies only if converged).
+            **{k: (float(v) if isinstance(v, bool) else v)
+               for k in _UMA_ENERGY_KEYS + _UMA_CONVERGENCE_KEYS for v in [info.get(k)]},
         }
 
     def fire(self) -> list[dict]:
@@ -436,10 +470,29 @@ class CatalystForge:
         atoms_dict_list: list[dict] = []
         csv_fieldnames: list[str] | None = None
 
-        for atoms in tqdm(items, desc="Processing", disable=self.opt_graph is not None):
-            fname    = atoms.info.get("fname") if atoms is not None else None
+        # Pass 1: checks per structure, in order (keeps OTF dedup memory/counts unchanged)
+        checked = []
+        for atoms in tqdm(items, desc="Checking", disable=self.opt_graph is not None):
+            fname = atoms.info.get("fname") if atoms is not None else None
+            checks, criteria = self._check_struc(atoms=atoms, fname=fname)
+            checked.append((atoms, fname, checks, criteria))
+
+        # Relax every survivor in one concurrent call
+        to_relax = [i for i, (atoms, _, checks, _) in enumerate(checked)
+                    if self.relax_otf and atoms is not None and _passed_all_checks(checks)]
+        results = self.relax_batch([checked[i][0] for i in to_relax])
+        relaxed = {}
+        for i, result in zip(to_relax, results):
+            atoms, _, checks, _ = checked[i]
+            relaxed[i] = self.relax(atoms=atoms, result=result)
+            checks["is_relaxed"] = atoms.info.get("is_relaxed")
+            checks["is_energy_stable"] = atoms.info.get("is_energy_stable")
+
+        # Pass 2: rows (and relaxed files) in the original order
+        for i, (atoms, fname, checks, criteria) in enumerate(checked):
             target_E = atoms.info.get("target_binding_E") if atoms is not None else None
-            atoms_dict = self._process_built_struc(atoms=atoms, fname=fname, target_E=target_E)
+            atoms_dict = self._build_row(atoms=atoms, fname=fname, target_E=target_E, checks=checks,
+                                         criteria=criteria, atoms_rlxd=relaxed.get(i))
             atoms_dict_list.append(atoms_dict)
             self._all_atoms.append(atoms)
 

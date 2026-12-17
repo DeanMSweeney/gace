@@ -126,8 +126,7 @@ def analyze_lmdb(dataset_path: str, n_samples: int = 10, out_file: str = "catflo
         n_samples:    Number of samples to dump (default: 10).
         out_file:     Output text file path (default: catflow_analysis.txt).
     """
-    config = {"src": dataset_path}
-    dataset = LazyLmdbDataset(config)
+    dataset = LazyLmdbDataset(src=dataset_path)
 
     header = "\n".join([
         "=" * 70,

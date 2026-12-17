@@ -56,8 +56,6 @@ from gace.utils.lmdb_loader import LazyLmdbDataset
 from gace.helm.config import Config
 
 # FairChem dataset handling
-from fairchem.core.datasets.lmdb_dataset import LmdbDataset
-from fairchem.core.preprocessing.atoms_to_graphs import AtomsToGraphs
 
 # ASE for atomic structure handling
 import ase
@@ -151,10 +149,9 @@ def main(cfg: Config) -> None:
         declare(f">>> Activated Debug mode with portions of OC20 train/val: {cfg.oc20_train} 🕷️")
     
         # Load small subset and split into train/val
-        pt = {"src": cfg.oc20_train}
-        train_set = LazyLmdbDataset(pt)
+        train_set = LazyLmdbDataset(src=cfg.oc20_train)
 
-        # Load permutations 
+        # Load permutations
         g = torch.Generator().manual_seed(cfg.seed)
         indices = torch.randperm(len(train_set), generator=g)[:cfg.num_debug_samples].tolist()
         train_set = Subset(train_set, indices=indices)
@@ -167,8 +164,7 @@ def main(cfg: Config) -> None:
             shuffle=True,
         )
 
-        pv = {"src": cfg.oc20_val}
-        val_set = LazyLmdbDataset(pv)
+        val_set = LazyLmdbDataset(src=cfg.oc20_val)
         val_loader = DataLoader(
             val_set,
             batch_size=cfg.batch_size,
@@ -184,8 +180,7 @@ def main(cfg: Config) -> None:
         declare(f">>> Activated Train mode with OC20: {cfg.oc20_train} 🦛")
 
         # Build training dataloader from LMDB database
-        pt = {"src": cfg.oc20_train}
-        train_set = LazyLmdbDataset(pt)
+        train_set = LazyLmdbDataset(src=cfg.oc20_train)
         train_loader = DataLoader(
             dataset=train_set,
             batch_size=cfg.batch_size,
@@ -195,8 +190,7 @@ def main(cfg: Config) -> None:
         )
 
         # Build validation dataloader
-        pv = {"src": cfg.oc20_val}
-        val_set = LazyLmdbDataset(pv)
+        val_set = LazyLmdbDataset(src=cfg.oc20_val)
         val_loader = DataLoader(
             dataset=val_set,
             batch_size=cfg.batch_size,
@@ -210,8 +204,7 @@ def main(cfg: Config) -> None:
         n = cfg.sampler_cfg.get("num_prim_atoms", None)
         declare(f">>> Activated Evaluation mode with OC20-test: {cfg.oc20_test} 🦉")
         declare(f">>> Primitive atom count: {'fixed at ' + str(n) if n is not None else 'sampling from histogram'} 🧙🏽‍♀️")
-        ptst = {"src": cfg.oc20_test}
-        test_set = LazyLmdbDataset(ptst)
+        test_set = LazyLmdbDataset(src=cfg.oc20_test)
 
         if cfg.num_eval_samples is not None:
             declare(f">>> Limiting eval to {cfg.num_eval_samples} samples")
@@ -243,6 +236,10 @@ def main(cfg: Config) -> None:
             pin_memory=pin_memory,
         )
         
+    # One UMA batcher per process is only tested on a single device
+    if cfg.sampler_cfg.relax_otf and (cfg.devices != 1 or cfg.num_nodes != 1):
+        raise ValueError("relax_otf requires devices=1 and num_nodes=1 (one UMA batcher per run)")
+
     # === Lightning Module Setup ===
     # Wrap model in LightningModule for training orchestration.
     orchestrator = LightFlowMatch(
@@ -297,13 +294,20 @@ def main(cfg: Config) -> None:
 
     # === Checkpoint Loading ===
     ckpt_path_for_trainer = cfg.ckpt_path
-    # In your main training script:
-    if cfg.ckpt_path and not cfg.resume_training:
+    if cfg.ckpt_path and not cfg.resume_training and str(cfg.ckpt_path).endswith(".safetensors"):
+        # Clean weights (step 0 export): keys already match this module, no pickle, no mocks
+        from safetensors.torch import load_file
+        declare(f">>> Loading safetensors weights from: {cfg.ckpt_path}")
+        orchestrator.load_state_dict(load_file(cfg.ckpt_path), strict=True)
+        declare("Model weights initialized. Training/Eval will proceed.")
+        ckpt_path_for_trainer = None
+
+    elif cfg.ckpt_path and not cfg.resume_training:
         declare(f">>> Loading CLEAN preprocessed weights from: {cfg.ckpt_path}")
         # Mock zatom so its checkpoint can be loaded without installing the package.
         # Uses a meta path finder so arbitrary-depth submodule refs (e.g.
         # zatom.models.architectures.Foo) are handled without knowing them in advance.
-        import sys, types
+        import importlib.abc, importlib.machinery, sys, types
 
         class _ZatomModule(types.ModuleType):
             """Module that returns dummy classes for any attribute (for pickle)."""
@@ -318,48 +322,24 @@ def main(cfg: Config) -> None:
                 setattr(self, name, cls)
                 return cls
 
-        class _ZatomFinder:
-            def find_module(self, fullname, path=None):
+        # Python 3.12 dropped find_module/load_module; use find_spec + create/exec_module
+        class _ZatomFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+            def find_spec(self, fullname, path=None, target=None):
                 if fullname == "zatom" or fullname.startswith("zatom."):
-                    return self
-            def load_module(self, fullname):
-                if fullname in sys.modules:
-                    return sys.modules[fullname]
-                mod = _ZatomModule(fullname)
-                mod.__package__ = fullname
+                    return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+                return None
+            def create_module(self, spec):
+                mod = _ZatomModule(spec.name)
                 mod.__file__ = "<zatom-mock>"  # must be a string for inspect
-                sys.modules[fullname] = mod
                 return mod
+            def exec_module(self, module):
+                pass
 
         if not any(type(f).__name__ == "_ZatomFinder" for f in sys.meta_path):
             sys.meta_path.insert(0, _ZatomFinder())
 
-        class _AdsflowModule(types.ModuleType):
-            __path__ = []
-            def __getattr__(self, name):
-                if name.startswith("__") and name.endswith("__"):
-                    raise AttributeError(name)
-                cls = type(name, (), {"__module__": self.__name__})
-                setattr(self, name, cls)
-                return cls
-
-        class _AdsflowFinder:
-            def find_module(self, fullname, path=None):
-                if fullname == "adsflow" or fullname.startswith("adsflow."):
-                    return self
-            def load_module(self, fullname):
-                if fullname in sys.modules:
-                    return sys.modules[fullname]
-                mod = _AdsflowModule(fullname)
-                mod.__package__ = fullname
-                mod.__file__ = "<adsflow-mock>"
-                sys.modules[fullname] = mod
-                return mod
-
-        if not any(type(f).__name__ == "_AdsflowFinder" for f in sys.meta_path):
-            sys.meta_path.insert(0, _AdsflowFinder())
-
-        checkpoint = torch.load(cfg.ckpt_path, map_location="cpu")
+        # weights_only=False: torch >= 2.6 defaults to True, which refuses the pickled mocks
+        checkpoint = torch.load(cfg.ckpt_path, map_location="cpu", weights_only=False)
 
         # Zatom saves its model at self.model.model (two levels), giving keys
         # like "model.model.transformer.*".  Our module uses self.model (one

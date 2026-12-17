@@ -10,10 +10,11 @@ import csv
 import glob
 import logging
 import os
+import pickle
 import statistics
 import time
 from functools import partial
-from multiprocessing import Pool
+from multiprocessing import Pool, get_context
 import pathlib
 
 import ase.io
@@ -23,6 +24,7 @@ from tqdm import tqdm
 from gace.utils.builder import rebuild_slab_from_prim
 from gace.utils.surface_matcher import SurfaceMatcher, canonical_repr
 from pymatgen.analysis.structure_matcher import StructureMatcher
+from pymatgen.core import Composition
 from pymatgen.io.ase import AseAtomsAdaptor
 
 log = logging.getLogger(__name__)
@@ -126,20 +128,34 @@ def _atoms_to_slab_structures(atoms, surface_matcher: bool, num_workers: int) ->
     return [s for s in structures if s is not None]
 
 
-def compute_uniqueness(atoms: list, surface_matcher: bool = False,
-                       num_workers: int = 8) -> dict:
+def compute_uniqueness(atoms: list, paths: list[str], surface_matcher: bool = False,
+                       num_workers: int = 8) -> tuple[dict, list[dict]]:
     """Batch structural uniqueness over a list of Atoms.
 
     Strips adsorbate (tags == 2), groups slabs via StructureMatcher (SurfaceMatcher on
-    canonicalized slabs with surface_matcher), and returns a uniqueness ratio dict
-    e.g. {'uniqueness (100)': 0.85}.
+    canonicalized slabs with surface_matcher). Returns a uniqueness ratio dict
+    e.g. {'uniqueness (100)': 0.85} and one row per slab with its group id,
+    representative (first member) and group size.
     """
-    structures = _atoms_to_slab_structures(atoms, surface_matcher=surface_matcher,
-                                           num_workers=num_workers)
+    structures = slab_structures_parallel(atoms, surface_matcher=surface_matcher,
+                                          num_workers=num_workers)
+    path_of = {id(s): p for p, s in zip(paths, structures, strict=True) if s is not None}
+    structures = [s for s in structures if s is not None]
     log.info(f"Grouping {len(structures)} slabs (single process)...")
     groups = _make_matcher(surface_matcher=surface_matcher).group_structures(structures)
+    rows = [{"path": path_of[id(s)], "group_id": gid, "representative": path_of[id(group[0])],
+             "group_size": len(group)}
+            for gid, group in enumerate(groups) for s in group]
     uniqueness = len(groups) / len(structures) if structures else 0.0
-    return {f"uniqueness ({len(structures)})": uniqueness}
+    return {f"uniqueness ({len(structures)})": uniqueness}, rows
+
+
+def write_uniqueness_csv(rows: list[dict], output_path: str) -> None:
+    with open(output_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["path", "group_id", "representative", "group_size"])
+        writer.writeheader()
+        writer.writerows(rows)
+    log.info(f"Per-file uniqueness groups written to {output_path}")
 
 
 def _frac(comp) -> dict:
@@ -248,7 +264,7 @@ def compute_novelty(atoms: list, paths: list[str], reference_atoms: list,
 
 def write_novelty_csv(rows: list[dict], output_path: str) -> None:
     with open(output_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["path", "formula", "novel", "composition_novel"])
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     log.info(f"Per-file novelty written to {output_path}")
@@ -290,6 +306,126 @@ def compute_composition_novelty(atoms: list, reference_atoms: list, composition_
         "unique_gen_formulas": len(set(gen_formulas)),
         "ref_formulas": len(ref_fracs),
     }
+
+
+# --composition_prefilter path. Set before the fork pools start; workers inherit them.
+_PREFILTER_SURFACE_MATCHER = True
+_PREFILTER_MATCHER: "StructureMatcher | None" = None
+_PREFILTER_REFS: dict = {}
+
+
+def _slab_frac(atoms) -> dict:
+    """Atomic fractions of the slab atoms (tags != 2)."""
+    slab = atoms[atoms.get_tags() != 2]
+    return _frac(Composition(slab.get_chemical_formula()))
+
+
+def _reduced_slab(atoms):
+    """Slab only, centered, canonicalized (surface_matcher), reduced once so fit() can skip reduction."""
+    slab = atoms[atoms.get_tags() != 2]
+    slab.center(vacuum=20.0, axis=2)
+    s = canonical_repr(slab) if _PREFILTER_SURFACE_MATCHER else AseAtomsAdaptor().get_structure(slab)
+    return StructureMatcher._get_reduced_structure(s, primitive_cell=True, niggli=True)
+
+
+def _ref_comp_entry(path: str) -> tuple[str, dict]:
+    return path, _slab_frac(ase.io.read(path))
+
+
+def _ref_reduced(item: tuple[int, str]):
+    i, path = item
+    return i, _reduced_slab(ase.io.read(path))
+
+
+def _first_match(job):
+    """(gen index, structure, candidate ids) -> (gen index, matched ref id or None, n checked)."""
+    g, structure, cands = job
+    for n, i in enumerate(cands, start=1):
+        if _PREFILTER_MATCHER.fit(_PREFILTER_REFS[i], structure, skip_structure_reduction=True):
+            return g, i, n
+    return g, None, len(cands)
+
+
+def compute_novelty_prefiltered(atoms: list, paths: list[str], reference_dirs: list[str],
+                                composition_tol: float, surface_matcher: bool, num_workers: int,
+                                ref_cache: pathlib.Path | None = None,
+                                stored_atoms: list | None = None) -> tuple[dict, dict, list[dict]]:
+    """Structural and composition novelty against a large reference set (e.g. all OC20 surfaces).
+
+    A generated slab's candidates are the reference slabs with the same element set and every
+    fraction within composition_tol; a slab with none is composition-novel. Candidates are tried
+    closest composition first, stopping at the first structural match, and only candidate
+    references are built. Compositions come from the slab atoms (tags != 2) on both sides.
+    stored_atoms, aligned with atoms, are the structures before rebuild_from_prim; their slab
+    composition must equal the rebuilt one.
+    ref_cache: pickle of reference compositions, loaded if it exists, written otherwise.
+    Returns (novelty dict, composition-novelty dict, per-file rows).
+    """
+    global _PREFILTER_SURFACE_MATCHER, _PREFILTER_MATCHER
+    if len(atoms) != len(paths):
+        raise ValueError(f"atoms ({len(atoms)}) and paths ({len(paths)}) are misaligned")
+    _PREFILTER_SURFACE_MATCHER = surface_matcher
+    _PREFILTER_MATCHER = _make_matcher(surface_matcher=surface_matcher)
+    _PREFILTER_REFS.clear()
+    ctx = get_context("fork")
+
+    fracs = [_slab_frac(a) for a in atoms]
+    if stored_atoms is not None:
+        for path, a, frac in zip(paths, stored_atoms, fracs, strict=True):
+            stored = _slab_frac(a)
+            if not _comps_match(stored, frac, 1e-6):
+                raise ValueError(f"{path}: stored slab {stored} != rebuilt slab {frac}")
+
+    with ctx.Pool(num_workers) as pool:
+        gen_structures = list(tqdm(pool.imap(_reduced_slab, atoms, chunksize=8),
+                                   total=len(atoms), desc="Generated slabs"))
+        if ref_cache is not None and ref_cache.exists():
+            with open(ref_cache, "rb") as f:
+                refs = pickle.load(f)
+        else:
+            ref_files = collect_structure_files(reference_dirs)
+            refs = list(tqdm(pool.imap(_ref_comp_entry, ref_files, chunksize=64),
+                             total=len(ref_files), desc="Reference compositions"))
+            if ref_cache is not None:
+                with open(ref_cache, "wb") as f:
+                    pickle.dump(refs, f)
+    log.info(f"Novelty (prefiltered): {len(atoms)} generated vs {len(refs)} reference slabs")
+
+    buckets = {}
+    for i, (_, frac) in enumerate(refs):
+        buckets.setdefault(frozenset(frac), []).append(i)
+    cands = []
+    for frac in fracs:
+        hits = [i for i in buckets.get(frozenset(frac), []) if _comps_match(frac, refs[i][1], composition_tol)]
+        hits.sort(key=lambda i: max(abs(frac[k] - refs[i][1][k]) for k in frac))
+        cands.append(hits)
+    needed = sorted({i for c in cands for i in c})
+    log.info(f"{sum(map(len, cands))} candidate pairs, {len(needed)} reference slabs to build")
+
+    with ctx.Pool(num_workers) as pool:
+        for i, s in tqdm(pool.imap_unordered(_ref_reduced, [(i, refs[i][0]) for i in needed], chunksize=8),
+                         total=len(needed), desc="Reference structures"):
+            _PREFILTER_REFS[i] = s
+
+    jobs = [(g, gen_structures[g], cands[g]) for g in range(len(atoms)) if cands[g]]
+    results = {g: (None, 0) for g in range(len(atoms))}
+    with ctx.Pool(num_workers) as pool:
+        for g, hit, n in tqdm(pool.imap_unordered(_first_match, jobs), total=len(jobs), desc="Matching"):
+            results[g] = (hit, n)
+
+    rows = []
+    for g, (path, s) in enumerate(zip(paths, gen_structures)):
+        hit, n_checked = results[g]
+        rows.append({"path": path, "formula": s.composition.reduced_formula, "novel": hit is None,
+                     "composition_novel": not cands[g], "n_candidates": len(cands[g]),
+                     "n_checked": n_checked, "matched_ref": "" if hit is None else refs[hit][0]})
+    n = len(rows)
+    novelty = {f"novelty ({n})": sum(r["novel"] for r in rows) / n}
+    composition_novelty = {
+        f"composition_novelty ({n}, tol={composition_tol})": sum(r["composition_novel"] for r in rows) / n,
+        "ref_slabs": len(refs),
+    }
+    return novelty, composition_novelty, rows
 
 
 # ---------------------------------------------------------------------------
@@ -426,12 +562,16 @@ def parse_args():
     p.add_argument("--eval_novelty_against", nargs="+", default=None, help="One or more directories of reference structures (e.g. OC20); reports fraction of generated slabs absent from them")
     p.add_argument("--composition_tol", type=float, default=0.05, help="Max per-element atomic-fraction difference for two slabs (same element set) to count as the same composition, used by composition uniqueness and novelty")
     p.add_argument("--rebuild_from_prim", default=True, action=argparse.BooleanOptionalAction, help="For uniqueness/novelty, rebuild generated slabs from atoms.info's primitive cell and M instead of using stored positions (--no-rebuild_from_prim to use stored positions)")
+    p.add_argument("--composition_prefilter", default=False, action="store_true", help="For novelty, match each generated slab only against reference slabs within --composition_tol (closest first, stop at first match). Needed for large references such as all OC20 surfaces")
+    p.add_argument("--ref_cache", type=pathlib.Path, default=None, help="With --composition_prefilter, pickle of reference compositions; loaded if it exists, written otherwise")
     p.add_argument("--surface_matcher", default=True, action=argparse.BooleanOptionalAction, help="For uniqueness/novelty, canonicalize slabs (surface normal along +z) and match with SurfaceMatcher instead of StructureMatcher (--no-surface_matcher for plain StructureMatcher)")
     p.add_argument("--sanitize", default=False, action="store_true", help="Run sanitisation checks")
     p.add_argument("--dedupe", default=False, action="store_true", help="Mark duplicate structures (records is_unique). With --sanitize, only valid structures are deduped; without it, every built structure is.")
     p.add_argument("--relax", default=False, action="store_true", help="Relax structures with the MLFF and report binding energies")
     p.add_argument("--n_strucs", type=int, default=None, help="Number of structures to process (default: all)")
-    p.add_argument("--mlff_checkpoint", default="EquiformerV2-31M-S2EF-OC20-All+MD")
+    p.add_argument("--mlff_checkpoint", default="uma-s-1p1", help="UMA model name")
+    p.add_argument("--uma_task", default="oc20", help="UMA task head")
+    p.add_argument("--relax_workers", type=int, default=32, help="Concurrent relaxations sharing one UMA batcher")
     p.add_argument("--energy_cutoff", type=float, default=10.0, help="Max binding energy (eV) for is_energy_stable; relaxed structures above it are not written")
     p.add_argument("--fmax", type=float, default=0.05, help="Force convergence criterion (eV/Å)")
     p.add_argument("--steps", type=int, default=200, help="Max optimizer steps")
@@ -442,6 +582,7 @@ def parse_args():
     p.add_argument("--relaxed_strucs", default="./relaxed_strucs", help="Output directory for relaxed structures")
     p.add_argument("--sanitized_strucs", default="./sanitized_strucs", help="Output directory for sanitized structures")
     p.add_argument("--output", default="./eval_report.txt", help="Path for output report")
+    p.add_argument("--uniqueness_csv", default="./uniqueness.csv", help="Per-file uniqueness groups CSV (written with --eval_uniqueness)")
     p.add_argument("--novelty_csv", default="./novelty.csv", help="Per-file novelty CSV (written with --eval_novelty_against)")
     return p.parse_args()
 
@@ -462,16 +603,26 @@ def main(**kwargs):
         gen_atoms = rebuild_slabs_parallel(gen_atoms, args.num_workers)
 
     # Uniqueness and novelty are pure post-processing passes over the loaded set.
-    uniqueness = compute_uniqueness(gen_atoms, surface_matcher=args.surface_matcher,
-                                    num_workers=args.num_workers) \
-        if args.eval_uniqueness else None
+    uniqueness = None
+    if args.eval_uniqueness:
+        uniqueness, uniqueness_rows = compute_uniqueness(gen_atoms, paths=gen_paths,
+                                                         surface_matcher=args.surface_matcher,
+                                                         num_workers=args.num_workers)
+        write_uniqueness_csv(rows=uniqueness_rows, output_path=args.uniqueness_csv)
     composition_uniqueness = compute_composition_uniqueness(gen_atoms, composition_tol=args.composition_tol,
                                                             num_workers=args.num_workers) \
         if args.eval_uniqueness else None
 
     novelty = None
     composition_novelty = None
-    if args.eval_novelty_against:
+    if args.eval_novelty_against and args.composition_prefilter:
+        novelty, composition_novelty, novelty_rows = compute_novelty_prefiltered(
+            gen_atoms, paths=gen_paths, reference_dirs=args.eval_novelty_against,
+            composition_tol=args.composition_tol, surface_matcher=args.surface_matcher,
+            num_workers=args.num_workers, ref_cache=args.ref_cache,
+            stored_atoms=[preloaded[p] for p in gen_paths] if args.rebuild_from_prim else None)
+        write_novelty_csv(rows=novelty_rows, output_path=args.novelty_csv)
+    elif args.eval_novelty_against:
         ref_files = collect_structure_files(args.eval_novelty_against)
         ref_atoms = list(load_atoms_parallel(ref_files, args.num_workers).values())
         novelty, novelty_rows = compute_novelty(gen_atoms, paths=gen_paths, reference_atoms=ref_atoms,
@@ -487,21 +638,21 @@ def main(**kwargs):
     if args.sanitize or args.relax or args.dedupe:
         from gace.utils.forge import CatalystForge
 
-        calculator = None
+        uma_batcher = None
         if args.relax:
-            from fairchem.core import OCPCalculator
-            from gace.utils.relaxation import Silent
-            log.info(f"Loading MLFF: {args.mlff_checkpoint}")
-            with Silent():
-                calculator = OCPCalculator(
-                    model_name=args.mlff_checkpoint,
-                    local_cache="./mlff_checkpoint_cache",
-                    cpu=args.cpu,
-                )
+            from gace.utils.relaxation import make_uma_batcher
+            log.info(f"Loading UMA: {args.mlff_checkpoint}/{args.uma_task}")
+            uma_batcher = make_uma_batcher(
+                uma_model=args.mlff_checkpoint,
+                device="cpu" if args.cpu else "cuda",
+                max_workers=args.relax_workers,
+            )
 
         cf = CatalystForge(
             batch_idx=0,
-            calculator=calculator,
+            uma_batcher=uma_batcher,
+            uma_model=args.mlff_checkpoint,
+            uma_task=args.uma_task,
             catalyst_dist_cutoff=args.catalyst_dist_cutoff,
             sanitize_otf=args.sanitize,
             dedupe_otf=args.dedupe,
@@ -517,6 +668,8 @@ def main(**kwargs):
             seed=args.seed,
         )
         rows = cf.fire()
+        if uma_batcher is not None:
+            uma_batcher.shutdown()
         sanitisation = summarize_results(rows)
 
     report = format_report(
