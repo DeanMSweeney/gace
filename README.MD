@@ -12,69 +12,86 @@ Given an adsorbate and a target binding energy, GACE generates a catalyst bulk c
 
 ## Installation
 
-Clone the repo first; the configs and training script come from it.
+GACE runs from one image per architecture (`arm64` for e.g. GH200, `amd64` for x86_64). It has GACE installed with CUDA 12.9, torch 2.8.0+cu129, fairchem-core 2.21.0 (UMA) and Python 3.12.
+
+**Docker.**
 
 ```bash
-git clone https://github.com/DeanMSweeney/gace.git
-cd gace
+docker pull deanmsweeney/adsflow:gace_release_arm64.0   # or gace_release_amd64.0
 ```
 
-**Docker (recommended).** The Dockerfiles expect `requirements.txt` at the repo root:
+**Apptainer.**
 
 ```bash
-cp docker_pkg_info/requirements.txt .
-docker build -f docker_pkg_info/Dockerfile.amd64 -t gace .   # x86_64 + CUDA 12.4
-# docker build -f docker_pkg_info/Dockerfile.arm64 -t gace . # arm64 (e.g. GH200)
-docker run --gpus all -it -v $(pwd):/workspace gace
+apptainer build --disable-cache gace.sif docker://deanmsweeney/adsflow:gace_release_arm64.0   # or gace_release_amd64.0
 ```
 
-**pip.** Python 3.10 with CUDA 12.4:
+The GACE checkpoint downloads from Hugging Face (`DeanMSweeney/gace`) on the first run. The UMA weights are gated on Hugging Face (`facebook/UMA`), so request access once. Docker needs your Hugging Face cache mounted, which holds the token. Apptainer uses your real home, so it picks up the cache and token without a mount.
+
+**Start the container** from a working folder, which is mounted at `/workspace`:
 
 ```bash
-pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cu124
-pip install torch_geometric pyg_lib torch-scatter torch-sparse torch-cluster torch-spline-conv \
-  -f https://data.pyg.org/whl/torch-2.4.0+cu124.html
-pip install --no-deps fairchem-core==1.10.0 torch-linear-assignment
-pip install -r docker_pkg_info/requirements.txt
-pip install -e .
+# Docker
+docker run --gpus all -it -v $(pwd):/workspace \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  deanmsweeney/adsflow:gace_release_arm64.0   # or gace_release_amd64.0
+
+# Apptainer
+apptainer exec --nv --bind $(pwd):/workspace --pwd /workspace gace.sif bash
 ```
 
-## Usage
+## Running GACE (no clone)
 
-Everything runs through one Hydra entry point, `sandbox/train.py`. The config chooses what it does: `train.yaml`, `test.yaml` or `generate.yaml` in `configs/` (`train` and `test` load the architecture from `configs/model_cfg/tft-large.yaml`; `generate` uses the same values built into the code, so it needs only `generate.yaml`). Pick one with `--config-name` and override any field on the command line.
+**1. Place the inputs** in the working folder: an adsorbate POSCAR (`ads.vasp`), `run.py` and `conf/generate.yaml`.
 
-**Generate** structures for an adsorbate (POSCAR) at a target binding energy:
+`run.py`:
+
+```python
+import hydra
+import time
+
+from gace.helm.config import Config
+from gace.helm.cli import main as orchestrate
+
+
+@hydra.main(config_path=None, config_name=None, version_base=None)
+def main(cfg: Config) -> None:
+    orchestrate(cfg)
+
+if __name__ == "__main__":
+    main()
+```
+
+`conf/generate.yaml` (fields left out use the defaults, see Configuration below):
+
+```yaml
+sampler_cfg:
+  inputted_adsorbate: ads.vasp # inputted adsorbate POSCAR 
+  target_binding_energy: -1.0 # desired target binding energy
+  num_generated_samples: 100 # number of structures to generate
+```
+
+**2. Run:**
 
 ```bash
-python sandbox/train.py --config-path ../configs --config-name generate \
-  sampler_cfg.inputted_adsorbate=ads.vasp \
-  sampler_cfg.target_binding_energy=-1.0 \
-  sampler_cfg.num_generated_samples=10
+python run.py --config-path conf --config-name generate
 ```
 
-If `ckpt_path` is not set, the checkpoint is downloaded from the Hugging Face repo `DeanMSweeney/gace`. Structures are written to `generated_strucs/`. Useful options: `sampler_cfg.target_element` (pin an element, e.g. `29` for Cu), `sampler_cfg.num_prim_atoms` (default 4), and `sampler_cfg.relax_otf=true` (MLFF relaxation).
+With the defaults, structures are sanitized, deduplicated and relaxed with UMA, and written to `relaxed_strucs/`.
 
-**Evaluate** on a held-out split:
+## Configuration
 
-```bash
-python sandbox/train.py --config-path ../configs --config-name test \
-  oc20_test=/path/to/val_ood/dataset_processed.lmdb
-```
+The templates in [`configs/`](https://github.com/DeanMSweeney/gace/tree/main/configs) cover each mode. Copy the ones you need into `conf/` and pick one with `--config-name`.
 
-**Train** (warm-started from the ZATOM-1 checkpoint via `ckpt_path`):
+- [`generate.yaml`](https://github.com/DeanMSweeney/gace/blob/main/configs/generate.yaml): generation for one adsorbate (POSCAR, target binding energy, number of samples, sampler and filtering options).
+- [`train.yaml`](https://github.com/DeanMSweeney/gace/blob/main/configs/train.yaml): training on the OC20 LMDBs (data paths, batch size, optimizer and loss weights, CFG dropout, W&B logging, checkpointing, DDP).
+- [`test.yaml`](https://github.com/DeanMSweeney/gace/blob/main/configs/test.yaml): evaluation on a held-out split (`oc20_test`, number of eval samples, sampler options).
+- [`model_cfg/tft-large.yaml`](https://github.com/DeanMSweeney/gace/blob/main/configs/model_cfg/tft-large.yaml): the transformer architecture. `train.yaml` and `test.yaml` load it through Hydra `defaults`, so keep it at `conf/model_cfg/`. `generate.yaml` does not need it.
 
-```bash
-python sandbox/train.py --config-path ../configs --config-name train \
-  oc20_train=/path/to/train/dataset_processed.lmdb \
-  oc20_val=/path/to/val_id/dataset_processed.lmdb \
-  ckpt_path=/path/to/zatom_1_xl_joint_pretraining_paper_weights.ckpt \
-  resume_training=false
-```
+Every option and its default lives in [`src/gace/helm/config.py`](https://github.com/DeanMSweeney/gace/blob/main/src/gace/helm/config.py). Any field left out of a YAML falls back to its default there, and fields can be overridden on the command line. A field in the YAML takes `key=value`, e.g. `sampler_cfg.num_generated_samples=10`. A field not in the YAML needs a leading `+`, e.g. `+sampler_cfg.relax_otf=false`. The options are grouped as:
 
-**Analyze** generated structures (validity, uniqueness, novelty, MLFF relaxation):
-
-```bash
-python scripts/process_strucs.py --traj_dirs generated_strucs/ --sanitize --eval_uniqueness --relax
-```
-
-All options and defaults are documented in `src/gace/helm/config.py`.
+- `Config`: top level (mode, dataset paths, batch size, devices, precision, logging, checkpoints, seed)
+- `sampler_cfg` (`SamplerConfig`): generation and evaluation (integration steps, targets, guidance weights, sanitizing, dedup, UMA relaxation, output folders)
+- `path_cfg` (`PathConfig`): the flow-matching path (x-matching, interpolant schedule, CFG dropout)
+- `optim_cfg` (`OptimizerConfig`): optimizer, LR schedule, EMA and loss weights
+- `model_cfg` (`ModelConfig`): the transformer architecture
