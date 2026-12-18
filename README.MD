@@ -3,12 +3,30 @@
 A flow-matching model that generates catalyst + adsorbate structures de novo.
 
 <p align="center">
-  <img src="docs/assets/gace_build.gif" alt="GACE generating catalyst surfaces with N*, O* and NO2* adsorbates over flow time" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gace_build_dark.webp">
+    <img src="docs/assets/gace_build_light.webp" alt="GACE generating catalyst surfaces with CO*, ethanol* and NO2* adsorbates over flow time" width="100%">
+  </picture>
 </p>
+
+> [!TIP]
+> **We highly recommend using GACE through an AI agent** that can run commands on your machine or cluster (e.g. Claude Code or Codex). Point the agent at this README and it can set up GACE, run generation, and summarize the results for you. For example, start with:
+>
+> ```text
+> Set up GACE from https://github.com/DeanMSweeney/gace following the README. Use the
+> gace_release Docker image that matches this machine's architecture (arm64 or amd64),
+> make sure the container has GPU access, and run a short test to confirm it works.
+> ```
+>
+> Then ask for what you need:
+>
+> ```text
+> Generate 100 catalysts for CO* with a target binding energy of -0.5 eV and summarize the results.
+> ```
 
 ## Overview
 
-Given an adsorbate and a target binding energy, GACE generates a catalyst bulk cell, its supercell matrix, and the adsorbate placement in a single flow. It is adapted from ZATOM-1, a 170M-parameter non-equivariant transformer, and fine-tuned on ~460k OC20 IS2RE configurations. Continuous quantities (positions, lattice, adsorbate geometry) follow a flow-matching path; atom types follow a masked discrete flow. Generated structures can be filtered for validity and relaxed with an OC20 MLFF.
+Given an adsorbate and a target binding energy, GACE generates a catalyst bulk cell, its supercell matrix, and the adsorbate placement in a single flow. It is adapted from ZATOM-1, a 170M-parameter non-equivariant transformer, and trained on ~460k OC20 IS2RE configurations. Continuous quantities (positions, lattice, adsorbate geometry) follow a flow-matching path; atom types follow a masked discrete flow. Generated structures can be filtered for validity and relaxed with an OC20 MLIP.
 
 ## Installation
 
@@ -43,6 +61,8 @@ apptainer exec --nv --bind $(pwd):/workspace --pwd /workspace gace.sif bash
 ## Running GACE (no clone)
 
 **1. Place the inputs** in the working folder: an adsorbate POSCAR (`ads.vasp`), `run.py` and `conf/generate.yaml`.
+
+For adsorbates within OC20, we recommend using the provided POSCARs in [`datasets/oc20_adsorbates/`](https://github.com/DeanMSweeney/gace/tree/main/datasets/oc20_adsorbates) as `inputted_adsorbate`. However, the model is not constrained to OC20 adsorbates.
 
 `run.py`:
 

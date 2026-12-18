@@ -44,7 +44,7 @@ ENV PIP_CONSTRAINT=/opt/constraints.txt
 # No --no-deps: torch already satisfies the pin, so pip resolves the rest normally.
 # pandas is only in fairchem's [extras] but scripts/relax_by_ads_uma.py imports it;
 # ase, tqdm, numpy and scipy arrive as fairchem dependencies.
-RUN pip install --no-cache-dir fairchem-core==2.21.0 pandas
+RUN pip install --no-cache-dir fairchem-core==2.21.0 pandas ase==3.29.0 ray==2.56.1
 
 # Fail the build if torch moved, lost CUDA, or if NumPy and torch disagree on ABI — the
 # last one is what broke the NGC build. torch.cuda.is_available() can't be used here,
