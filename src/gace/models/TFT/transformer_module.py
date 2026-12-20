@@ -42,6 +42,8 @@ class TransformerModule(nn.Module):
         jvp_attn: Whether to use JVP attention.
         cross_attention: Whether to use cross-attention layers.
         add_sinusoid_posenc: Whether to add sinusoidal positional encoding.
+        ads_sinusoid_posenc: Whether adsorbate tokens receive that encoding (False = adsorbate
+            atoms are permutation-equivariant; slab tokens keep it).
         concat_combine_input: Whether to concatenate and combine inputs.
         custom_weight_init: Custom weight initialization method (None, "xavier", "kaiming", "orthogonal", "uniform", "eye", "normal").
             NOTE: "uniform" does not work well.
@@ -64,6 +66,7 @@ class TransformerModule(nn.Module):
         jvp_attn: bool = False,
         cross_attention: bool = True,
         add_sinusoid_posenc: bool = True,
+        ads_sinusoid_posenc: bool = True,
         concat_combine_input: bool = False,
         disable_prenorm: bool = False,
         custom_weight_init: Optional[
@@ -90,6 +93,13 @@ class TransformerModule(nn.Module):
         self.jvp_attn = jvp_attn
         self.cross_attention = cross_attention
         self.add_sinusoid_posenc = add_sinusoid_posenc
+        # When False, adsorbate tokens get no positional encoding, making the model
+        # permutation-equivariant over adsorbate atoms (slab encoding is unaffected).
+        self.ads_sinusoid_posenc = ads_sinusoid_posenc
+        # RoPE would reintroduce adsorbate indices via pos_ids / query_pos_ids.
+        assert rope_base is None or ads_sinusoid_posenc, (
+            "ads_sinusoid_posenc=False requires rope_base=None (RoPE encodes adsorbate indices)."
+        )
         self.concat_combine_input = concat_combine_input
         self.custom_weight_init = custom_weight_init
         self.disable_prenorm = disable_prenorm
@@ -371,6 +381,8 @@ class TransformerModule(nn.Module):
             embed_posenc = torch.zeros(batch_size, total_seq_len, self.hidden_dim, device=device)
         embed_posenc_prim = embed_posenc[:, :prim_seq_len, :]  # (B, M, C)
         embed_posenc_ads = embed_posenc[:, prim_seq_len:, :]   # (B, N,  C)
+        if not self.ads_sinusoid_posenc:
+            embed_posenc_ads = torch.zeros_like(embed_posenc_ads)
 
         # Embed type ids (prim = 0, ads = 1)
         embed_prim_type_ids = self.type_embed(prim_type_ids)  # (B, M, C)
